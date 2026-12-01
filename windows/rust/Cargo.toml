@@ -17,6 +17,12 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+[features]
+# Enables the `--bench` measurement mode. Off by default: it is a development
+# tool, and the code it needs (timing, sorting, formatting) is not worth
+# carrying in the shipped binary.
+bench = []
+
 [dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

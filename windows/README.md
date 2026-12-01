@@ -1,13 +1,13 @@
 # DeepSeek Price Clock for Windows 11
 
 The Windows 11 side of [deepseek-price-clock-gnome](https://github.com/E4crypt3d/deepseek-price-clock-gnome):
-a tray dot that opens the same price clock the GNOME extension puts in the top
+a tray whale that opens the same price clock the GNOME extension puts in the top
 bar — a status dot, a live countdown, the 24-hour peak/off-peak timeline, the
 next four windows and the current rates, in a rounded card that follows the
 Windows light or dark app theme.
 
-The dot is green when off-peak, red when peak. Hover it for the countdown, click
-it for the card.
+The whale is green when off-peak, red when peak. Hover it for the countdown,
+click it for the card.
 
 ![The card in the dark theme](../docs/windows-card-dark.png)
 
@@ -17,7 +17,7 @@ typeface in this image is the build machine's fallback; Windows uses Segoe UI.*
 No installer, no admin rights, no dependencies, no background service. It ships
 two ways: `DeepSeekPriceClock.exe`, a small native binary in `rust/`, and the
 original PowerShell script that runs on the PowerShell 5.1 and .NET Framework
-that ship with Windows 11. Both show the same dot and read the same rules. The
+that ship with Windows 11. Both show the same whale and read the same rules. The
 native build is the one with the card; the PowerShell fallback keeps the simpler
 tray menu.
 
@@ -49,7 +49,8 @@ That is the whole install. Use **Start with Windows** in the card to have it com
 back at login (a per-user `Run` value, no admin rights), and **Quit** to stop it.
 The indicator re-adds itself if Explorer restarts, so it does not disappear for
 the rest of the session. Both builds take the same single-instance lock, so at
-login only one dot appears even if both autostarts were set, but pick one anyway.
+login only one whale appears even if both autostarts were set, but pick one
+anyway.
 
 Or use the PowerShell version, from a release zip or from the repo:
 
@@ -83,11 +84,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 
 ## Using it
 
-- Click the dot, with either button, to open the card. Click the dot again,
+- Click the whale, with either button, to open the card. Click it again,
   press **Esc**, or click anywhere else to close it.
-- The dot is green off-peak and red peak; its tooltip carries the countdown.
+- The whale is green off-peak and red peak, and is drawn in a light or dark
+  palette to match the taskbar; its tooltip carries the countdown.
 - **Local / UTC** in the card header switches every time in the card, including
   the timeline. The choice is remembered.
+- **12-hour clock** near the bottom switches between `15:00` and `3:00 PM`,
+  including the timeline's tick labels. The choice is remembered.
 - The big number is the time left in the current window. Under it is the day's
   timeline, with a line at the current minute.
 - **Price windows** lists the current window and the next three, with the current
@@ -107,7 +111,7 @@ other scaling.
 ![The card in the light theme](../docs/windows-card-light.png)
 
 Only one instance runs at a time, so autostart plus a manual start will not give
-you two dots.
+you two whales.
 
 ## Pricing rules
 
@@ -170,13 +174,89 @@ That writes `card.bmp` (dark) and `card-light.bmp` (light).
 | `rust/src/main.rs` | The native tray app: window, tray icon, timers, settings, placement |
 | `rust/src/paint.rs` | The card: layout, rounded shapes, shadow, text, hit areas, themes |
 | `rust/src/pricing.rs` | Pricing rules, timeline segments and window list, shared and tested |
+| `rust/build.rs` | Compiles `app.rc`: the exe icon and the version block Explorer shows |
+| `rust/assets/` | Generated: `app.ico` plus one alpha mask per tray size |
+| `tools/make-icons.py` | Rasterises `assets/whale_logo.svg` into `rust/assets/` (standard library only) |
+
+## Icon and metadata
+
+The notification area shows the project's whale, not a plain dot: green while
+off-peak, red while peak, and in a deeper green/red when the taskbar is light so
+it still has contrast.
+
+The mark comes from [`assets/whale_logo.svg`](../assets/whale_logo.svg).
+`tools/make-icons.py` rasterises those Bezier curves straight into each icon
+size rather than shrinking a screenshot, and does two things that decide whether
+the mark survives at 16 px: it fits the drawing's ink box to the cell, because
+the artwork is wider than it is tall and scaling the viewBox leaves it floating;
+and it dilates the outline slightly, because at icon sizes the strokes otherwise
+land around two pixels and read as wispy. It writes bare 8-bit alpha masks, one
+per tray size, which the app tints at startup — 6 KB for the whole set rather
+than ~170 KB of pre-coloured `.ico` files — and one icon is built for the DPI
+actually in use instead of four kept around in case.
+
+The exe carries a normal Windows version block, so right-click → **Properties** →
+**Details** shows the author, description, version and the upstream credit. It is
+generated by `rust/build.rs` from `Cargo.toml`, so the numbers cannot drift from
+the tag. Rebuilding the assets after an artwork change:
+
+```bash
+python windows/tools/make-icons.py
+```
+
+### Updating with autostart on
+
+The Run entry holds the exe's absolute path, so replacing the file in place
+keeps working as-is. If you unpack a new version somewhere else, just run it
+once: it detects that the entry names another copy and takes it over, so the
+next login starts the new build. Nothing needs to be toggled.
+
+## Measuring a repaint
+
+The card is the only thing in the app that repeats, so it is the only thing worth
+timing. `--bench` renders it in a loop and reports the distribution:
+
+```bash
+cargo build --release --target x86_64-pc-windows-gnu --features bench
+./deepseek-price-clock.exe --bench 500
+```
+
+```
+iterations 500
+mean 27966722 ns   p50 27539100   p95 30222800   p99 36204400   max 38192000
+```
+
+The mode is behind the `bench` feature so the shipped binary does not carry it —
+it costs about 12 KB, mostly the timing and formatting code.
+
+## Measuring a repaint
+
+The card is the only thing in the app that repeats, so it is the only thing worth
+timing. `--bench` renders it in a loop and reports the distribution:
+
+```bash
+cargo build --release --target x86_64-pc-windows-gnu --features bench
+./deepseek-price-clock.exe --bench 500
+```
+
+```
+iterations 500
+mean 27966722 ns   p50 27539100   p95 30222800   p99 36204400   max 38192000
+```
+
+The mode is behind the `bench` feature so the shipped binary does not carry it —
+it costs about 12 KB, mostly the timing and formatting code.
 
 ## Notes
 
-- Windows 11 puts new tray icons in the overflow chevron until you drag the dot
+- Windows 11 puts new tray icons in the overflow chevron until you drag the whale
   onto the taskbar; after that it stays visible.
-- The dot and the card are drawn in code in the native build, so the repo has no
-  image assets.
+- The tray whale is rasterised from [`assets/whale_logo.svg`](../assets/whale_logo.svg) by
+  `tools/make-icons.py` into bare alpha masks, and the app tints them at
+  startup; the exe and window icon is the same mark as a normal `.ico`.
+- The card is drawn into one reusable bitmap and one font set that live as long
+  as the app does, so an open card allocates nothing per tick and a closed one
+  allocates nothing at all. GDI objects are freed when they are replaced.
 - The tray timer fires every 20 seconds, which keeps the tooltip honest and
   catches a price flip promptly. The card has its own one second timer while it
   is open, so its countdown ticks live, and does no work once closed.

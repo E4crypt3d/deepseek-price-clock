@@ -1,16 +1,21 @@
+<p align="center">
+  <img src="assets/whale_logo.svg" alt="DeepSeek Price Clock" width="104" height="104">
+</p>
+
 # DeepSeek Price Clock
 
 A GNOME Shell extension and a Windows 11 tray clock for DeepSeek's peak and
 off-peak API pricing — the same rules and the same clock on both.
 
 DeepSeek charges roughly half price when it is off-peak. This keeps that fact in
-sight: a whale and a countdown in the GNOME top bar, or a green/red dot in the
+sight: a whale and a countdown in the GNOME top bar, or the same whale in the
 Windows notification area that opens the same clock as a card. Green means
 off-peak, red means peak, and both show how long is left.
 
 **Jump to:** [Previews](#previews) · [What it shows](#what-it-shows) ·
 [Install](#install) · [Windows 11](#windows-11) ·
-[Pricing rules](#pricing-rules-implemented) · [Tests](#tests) · [Files](#files)
+[Pricing rules](#pricing-rules-implemented) · [Tests](#tests) · [Files](#files) ·
+[Changelog](CHANGELOG.md)
 
 > **Credit:** all of the pricing logic, the peak/off-peak window model, the weekend
 > and Chinese-holiday rules and the rate table come from **[@deepakness](https://github.com/deepakness)**'s
@@ -53,22 +58,24 @@ typeface; on Windows the card is drawn in Segoe UI.*
 
 **GNOME** puts the clock in the top bar: `🐳 3:12` counting down to the next
 flip, and `12:45` once under an hour. **Windows** has no supported way to put live
-text in the taskbar, so the dot's tooltip carries the countdown and clicking the
-dot opens the card.
+text in the taskbar, so the tray icon's tooltip carries the countdown and
+clicking the whale opens the card.
 
-**Click the indicator or the dot** for:
+**Click the indicator or the whale** for:
 
 - current state badge with a status dot, and a live `h:mm:ss` countdown
-- when the next window opens, in Local or UTC (toggle in the header)
+- when the next window opens, in Local or UTC, and in 24-hour or 12-hour
+  form (both toggles are in the header)
 - a 24-hour timeline of peak/off-peak segments with a "now" marker
 - the current price window and the next three, with durations
 - current per-1M-token rates for V4.1 Flash and V4 Pro, plus the rates that start
   at the flip
 - a switch for notifications when the price flips
-- a link to the upstream price clock
+- a link to DeepSeek's official pricing page
 
 On Windows the card adds a **Start with Windows** switch and **Quit**, and
-remembers the notification and Local/UTC choices between sessions.
+remembers the notification, Local/UTC and 12/24-hour choices between
+sessions.
 
 ## Install
 
@@ -100,7 +107,7 @@ Update after `git pull`: re-run `./install.sh` and log out and back in again.
 The same clock runs from the [`windows/`](windows/) folder. There are two builds:
 the native `DeepSeekPriceClock.exe` (a small Rust program that draws the card) and
 a PowerShell 5.1 fallback that runs on the .NET Framework that ships with Windows.
-Both read the same rules and show the same dot; the native build is the one with
+Both read the same rules and show the same whale; the native build is the one with
 the card above, and the PowerShell fallback keeps the simpler tray menu.
 
 No installer, no admin rights, no service, no dependencies. Each release attaches
@@ -116,9 +123,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1 -Start
 ```
 
 Use **Start with Windows** in the card to have it come back at login, and **Quit**
-to stop it. Only one copy runs at a time, and the dot comes back if Explorer
+to stop it. Only one copy runs at a time, and the whale comes back if Explorer
 restarts. Windows 11 hides new tray icons in the overflow chevron until you drag
-the dot onto the taskbar.
+the whale onto the taskbar.
 
 The card follows the Windows app theme, light or dark, and is per-monitor DPI
 aware. See [`windows/README.md`](windows/README.md) for the details, the preview
@@ -212,6 +219,9 @@ stores it under `HKCU\Software\DeepSeekPriceClock`.
 | `tests/price.test.mjs` | edge-case tests for the pricing logic (`npm test`) |
 | `docs/` | HTML/CSS source of the GNOME previews, and the rendered images above |
 | `windows/` | the Windows 11 clock: native Rust tray app with the card, PowerShell fallback, and their own tests |
+| `windows/rust/assets/` | the whale icon and tray masks, generated from `assets/whale_logo.svg` |
+| `windows/tools/make-icons.py` | rebuilds those assets from the SVG |
+| `CHANGELOG.md` | release notes, newest first |
 
 ## Uninstall
 

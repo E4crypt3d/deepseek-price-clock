@@ -42,10 +42,12 @@ mod win {
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    #[cfg(feature = "bench")]
+    use std::time::Instant;
 
     use deepseek_price_clock::pricing::{self, Kind};
 
-    use crate::paint::{self, Action, Card, Model, RateRow, WindowRow, Zone};
+    use crate::paint::{self, Action, Card, Model, RateRow, Surface, WindowRow, Zone};
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HWND, LPARAM, LRESULT,
@@ -53,7 +55,7 @@ mod win {
     };
     use windows_sys::Win32::Graphics::Gdi::{
         CreateBitmap, CreateDIBSection, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromPoint,
-        ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, MONITORINFO,
+        ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, MONITORINFO,
         MONITOR_DEFAULTTONEAREST, RGBQUAD,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -73,13 +75,15 @@ mod win {
         NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadCursorW, PostQuitMessage,
-        RegisterClassW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
-        ShowWindow, TranslateMessage, UpdateLayeredWindow, HICON, ICONINFO, IDC_ARROW, IDC_HAND,
-        MSG, SW_SHOWNA, WM_ACTIVATE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_KEYDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CreateIconFromResourceEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
+        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer,
+        LoadCursorW, LookupIconIdFromDirectoryEx, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow,
+        TranslateMessage, UpdateLayeredWindow, HICON, ICONINFO, IDC_ARROW, IDC_HAND,
+        LR_DEFAULTCOLOR, MSG, SM_CXSMICON, SW_SHOWNA, WM_ACTIVATE, WM_APP, WM_CONTEXTMENU,
+        WM_DESTROY, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
+        WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP,
     };
 
     const APP_NAME: &str = "DeepSeek Price Clock";
@@ -106,10 +110,6 @@ mod win {
     /// `WM_THEMECHANGED`.
     const WM_THEMECHANGED: u32 = 0x031A;
     const VK_ESCAPE: usize = 0x1B;
-
-    /// Same dot colours as the GNOME extension: green off-peak, red peak.
-    const OFF_RGB: (u8, u8, u8) = (87, 227, 137);
-    const PEAK_RGB: (u8, u8, u8) = (255, 123, 114);
 
     /// Rates per 1M tokens (input cache hit, input cache miss, output), from the
     /// upstream extension's table and `price.js`.
@@ -154,16 +154,29 @@ mod win {
     struct App {
         hwnd: HWND,
         nid: NOTIFYICONDATAW,
-        off_icon: HICON,
-        peak_icon: HICON,
+        /// The project's whale mark, tinted green off-peak and red peak, and
+        /// rebuilt only when the state, theme or DPI actually changes.
+        icon: TrayIcon,
         last_kind: Option<Kind>,
         notify: bool,
         zone: Zone,
         dark: bool,
+        /// 12-hour times, remembered between sessions like the zone.
+        twelve_hour: bool,
+        /// Cached autostart state. Reading it is a registry round trip, and it
+        /// used to run on every one-second repaint for a value that changes
+        /// only when the switch is clicked or the user edits the Run key.
+        autostart: bool,
+        /// DPI scale of the monitor the card opened on. Queried once per open
+        /// instead of once per repaint: the card never moves while it is up.
+        scale: f32,
         icon_added: bool,
         shown: bool,
         hover: Option<Action>,
         hits: Vec<(Action, RECT)>,
+        /// Reused across every repaint, so an open card allocates nothing per
+        /// second and a closed one allocates nothing at all.
+        surface: Surface,
         /// Screen position of the card's visible top-left, kept while it is
         /// open so a repaint never makes it jump under the mouse.
         origin: (i32, i32),
@@ -178,11 +191,14 @@ mod win {
             nid.hWnd = hwnd;
             nid.uID = TRAY_ICON_ID;
             nid.uCallbackMessage = TRAY_MESSAGE;
+            let exe = current_exe();
+            // A newer copy started from a different folder takes the entry over,
+            // so the next login starts this build rather than the old one.
+            adopt_autostart(&exe);
             App {
                 hwnd,
                 nid,
-                off_icon: draw_dot(OFF_RGB),
-                peak_icon: draw_dot(PEAK_RGB),
+                icon: TrayIcon::new(),
                 last_kind: None,
                 notify: read_dword("Notify").map(|v| v != 0).unwrap_or(true),
                 zone: match read_dword("Zone") {
@@ -190,34 +206,34 @@ mod win {
                     _ => Zone::Local,
                 },
                 dark: system_is_dark(),
+                twelve_hour: read_dword("Clock12").map(|v| v != 0).unwrap_or(false),
+                autostart: autostart_enabled(),
+                scale: 1.0,
                 icon_added: false,
                 shown: false,
                 hover: None,
                 hits: Vec::new(),
+                surface: Surface::default(),
                 origin: (0, 0),
                 hidden_at_ms: 0,
-                exe: current_exe(),
+                exe,
             }
         }
 
-        fn icon_for(&self, kind: Kind) -> HICON {
-            if kind.is_peak() {
-                self.peak_icon
-            } else {
-                self.off_icon
-            }
-        }
-
-        /// Paint the tray dot and tooltip. Called every 20 s and after a theme
+        /// Paint the tray icon and tooltip. Called every 20 s and after a theme
         /// switch, so a lost icon is put back within one tick.
         fn refresh_tray(&mut self) {
             let now = now_secs();
             let kind = pricing::kind_at(now);
             let next = pricing::next_switch(now);
+            // Re-read here rather than per repaint: this runs every 20 s, so an
+            // external change to the Run key still shows up promptly.
+            self.autostart = autostart_enabled();
             let left = pricing::format_countdown(next.time - now);
 
+            let icon = self.icon.get(kind.is_peak(), self.dark);
             self.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            self.nid.hIcon = self.icon_for(kind);
+            self.nid.hIcon = icon;
             self.nid.szTip = fixed_text(&format!(
                 "DeepSeek {} · {left} left",
                 kind.label().to_lowercase()
@@ -268,10 +284,19 @@ mod win {
                 self.dark,
                 self.hover,
                 self.notify,
-                autostart_enabled(),
+                self.autostart,
+                self.twelve_hour,
             );
-            let scale = dpi_scale_at_cursor();
-            let Some(card) = paint::render(&model, scale) else {
+            // The scale is fixed for the life of an open card: `place_card`
+            // only runs on a fresh open, so re-querying the monitor every
+            // second would be two syscalls for an unchanging value.
+            if !keep_origin || !self.shown {
+                self.scale = dpi_scale_at_cursor();
+            }
+            let scale = self.scale;
+            // One surface for the life of the app: the card repaints every
+            // second, so it must not allocate a DIB or a font family per frame.
+            let Some(card) = paint::paint(&mut self.surface, &model, scale) else {
                 return false;
             };
 
@@ -284,7 +309,6 @@ mod win {
             unsafe {
                 let screen: HDC = GetDC(null_mut());
                 if screen.is_null() {
-                    card.destroy();
                     return false;
                 }
                 let destination = POINT {
@@ -317,7 +341,6 @@ mod win {
             }
 
             self.hits = card.hits.clone();
-            card.destroy();
 
             if !self.shown {
                 unsafe {
@@ -385,8 +408,15 @@ mod win {
                     self.show_popup(true);
                 }
                 Action::ToggleAutostart => {
-                    let enabled = autostart_enabled();
-                    set_autostart(&self.exe, !enabled);
+                    let enabled = !self.autostart;
+                    if set_autostart(&self.exe, enabled) {
+                        self.autostart = enabled;
+                    }
+                    self.show_popup(true);
+                }
+                Action::ToggleClockFormat => {
+                    self.twelve_hour = !self.twelve_hour;
+                    write_dword("Clock12", self.twelve_hour as u32);
                     self.show_popup(true);
                 }
                 Action::OpenPricing => {
@@ -420,6 +450,7 @@ mod win {
         hover: Option<Action>,
         notify: bool,
         autostart: bool,
+        twelve_hour: bool,
     ) -> Model {
         let kind = pricing::kind_at(now);
         let peak = kind.is_peak();
@@ -448,12 +479,16 @@ mod win {
             .iter()
             .map(|window| {
                 let range = if same_day(window.start, window.end, zone) {
-                    format!("{} – {}", hhmm(window.start, zone), hhmm(window.end, zone))
+                    format!(
+                        "{} – {}",
+                        hhmm(window.start, zone, twelve_hour),
+                        hhmm(window.end, zone, twelve_hour)
+                    )
                 } else {
                     format!(
                         "{} – {}",
-                        hhmm(window.start, zone),
-                        day_hhmm(window.end, zone)
+                        hhmm(window.start, zone, twelve_hour),
+                        day_hhmm(window.end, zone, twelve_hour)
                     )
                 };
                 let meta = if window.current {
@@ -484,7 +519,7 @@ mod win {
 
         let next_rates = format!(
             "From {} · {}: {}",
-            flip_label(end, now, zone),
+            flip_label(end, now, zone, twelve_hour),
             if next == 1 { "peak" } else { "off-peak" },
             MODELS
                 .iter()
@@ -510,7 +545,7 @@ mod win {
             until: format!(
                 "{} starts {}",
                 if peak { "Off-peak" } else { "Peak" },
-                flip_label(end, now, zone)
+                flip_label(end, now, zone, twelve_hour)
             ),
             segments: pricing::display_segments(
                 now,
@@ -531,6 +566,7 @@ mod win {
             next_rates,
             notify,
             autostart,
+            twelve_hour,
             hover,
         }
     }
@@ -616,14 +652,24 @@ mod win {
         pricing::WEEKDAYS[index as usize]
     }
 
-    fn hhmm(secs: i64, zone: Zone) -> String {
+    /// "15:00" or "3:00 PM", per the card's own toggle rather than the locale,
+    /// so both builds read the same way.
+    fn hhmm(secs: i64, zone: Zone, twelve: bool) -> String {
         let (_, _, _, hour, minute) = parts(secs, zone);
-        format!("{hour:02}:{minute:02}")
+        if !twelve {
+            return format!("{hour:02}:{minute:02}");
+        }
+        let suffix = if hour < 12 { "AM" } else { "PM" };
+        let hour12 = match hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        format!("{hour12}:{minute:02} {suffix}")
     }
 
-    fn day_hhmm(secs: i64, zone: Zone) -> String {
+    fn day_hhmm(secs: i64, zone: Zone, twelve: bool) -> String {
         let value = parts(secs, zone);
-        format!("{} {:02}:{:02}", weekday_name(value), value.3, value.4)
+        format!("{} {}", weekday_name(value), hhmm(secs, zone, twelve))
     }
 
     fn same_day(a: i64, b: i64, zone: Zone) -> bool {
@@ -633,11 +679,11 @@ mod win {
     }
 
     /// "Sat 04:00" when the flip crosses midnight, plain time otherwise.
-    fn flip_label(secs: i64, from: i64, zone: Zone) -> String {
+    fn flip_label(secs: i64, from: i64, zone: Zone, twelve: bool) -> String {
         if same_day(secs, from, zone) {
-            hhmm(secs, zone)
+            hhmm(secs, zone, twelve)
         } else {
-            day_hhmm(secs, zone)
+            day_hhmm(secs, zone, twelve)
         }
     }
 
@@ -737,6 +783,9 @@ mod win {
                     let dark = system_is_dark();
                     if dark != app.dark {
                         app.dark = dark;
+                        // The tray whale is drawn in a light or dark palette,
+                        // so it has to be swapped along with the card.
+                        app.refresh_tray();
                         if app.shown {
                             app.show_popup(true);
                         }
@@ -784,11 +833,30 @@ mod win {
         }
 
         let args: Vec<String> = std::env::args().collect();
+        // A tiny benchmark for the per-second path, so render-cost changes can
+        // be measured instead of guessed at. Feature-gated so release builds do
+        // not carry it.
+        #[cfg(not(feature = "bench"))]
+        if args.iter().any(|arg| arg == "--bench") {
+            eprintln!("this build has no --bench; rebuild with --features bench");
+            return;
+        }
+
+        #[cfg(feature = "bench")]
+        if let Some(index) = args.iter().position(|arg| arg == "--bench") {
+            let iterations = args
+                .get(index + 1)
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(2000);
+            bench(iterations);
+            return;
+        }
+
         if let Some(index) = args.iter().position(|arg| arg == "--preview") {
             let Some(path) = args.get(index + 1) else {
                 eprintln!(
                     "usage: DeepSeekPriceClock.exe --preview <file.bmp> \
-                     [unix-seconds] [scale] [local|utc]"
+                     [unix-seconds] [scale] [local|utc] [12h]"
                 );
                 return;
             };
@@ -804,7 +872,10 @@ mod win {
                 Some("utc") => Zone::Utc,
                 _ => Zone::Local,
             };
-            preview(path, now, scale, zone);
+            // Optional fifth argument, so the 12-hour layout can be checked
+            // without opening the card.
+            let twelve = matches!(args.get(index + 5).map(String::as_str), Some("12h"));
+            preview(path, now, scale, zone, twelve);
             return;
         }
 
@@ -831,7 +902,9 @@ mod win {
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: instance,
-                hIcon: null_mut(),
+                // The class icon is what Explorer and Alt-Tab fall back to;
+                // the whale logo rather than a blank rectangle.
+                hIcon: app_icon(32, 32),
                 hCursor: null_mut(),
                 hbrBackground: null_mut(),
                 lpszMenuName: null(),
@@ -870,25 +943,83 @@ mod win {
                 DispatchMessageW(&msg);
             }
 
-            if let Some(app) = (*APP.0.get()).take() {
+            if let Some(mut app) = (*APP.0.get()).take() {
                 Shell_NotifyIconW(NIM_DELETE, &app.nid);
-                if !app.off_icon.is_null() {
-                    DestroyIcon(app.off_icon);
-                }
-                if !app.peak_icon.is_null() {
-                    DestroyIcon(app.peak_icon);
-                }
+                app.icon.destroy();
             }
             CloseHandle(mutex);
         }
     }
 
+    /// Time `build_model` + `paint` the way the one-second tick runs them.
+    ///
+    /// This is the whole per-tick cost apart from the final blit, and it is the
+    /// only thing in the app that repeats, so it is the only thing worth
+    /// measuring.
+    #[cfg(feature = "bench")]
+    fn bench(iterations: usize) {
+        let mut surface = Surface::default();
+        let now = now_secs();
+        let scale = 1.25;
+
+        for _ in 0..64 {
+            let model = build_model(now, Zone::Local, true, None, true, false, false);
+            if paint::paint(&mut surface, &model, scale).is_none() {
+                eprintln!("paint failed during warm-up");
+                return;
+            }
+        }
+
+        let mut samples = Vec::with_capacity(iterations);
+        for i in 0..iterations {
+            let model = build_model(now + i as i64, Zone::Local, true, None, true, false, false);
+            let started = Instant::now();
+            let ok = paint::paint(&mut surface, &model, scale).is_some();
+            samples.push(started.elapsed().as_nanos() as u64);
+            if !ok {
+                eprintln!("paint failed at iteration {i}");
+                return;
+            }
+        }
+
+        samples.sort_unstable();
+        // Integer nanoseconds throughout: `{:.1}` would pull the float
+        // formatter into the binary, which is ~34 KB on a build that otherwise
+        // never formats a float.
+        let at = |p: usize| samples[(samples.len() - 1) * p / 100];
+        let mean = samples.iter().sum::<u64>() / samples.len() as u64;
+        // What the per-repaint path used to pay for and no longer does.
+        let calls = 200;
+        let started = Instant::now();
+        for _ in 0..calls {
+            std::hint::black_box(autostart_enabled());
+        }
+        let registry_ns = started.elapsed().as_nanos() as u64 / calls as u64;
+        let started = Instant::now();
+        for _ in 0..calls {
+            std::hint::black_box(dpi_scale_at_cursor());
+        }
+        let dpi_ns = started.elapsed().as_nanos() as u64 / calls as u64;
+        println!("autostart_enabled {registry_ns} ns/call");
+        println!("dpi_scale_at_cursor {dpi_ns} ns/call");
+
+        println!("iterations {iterations}");
+        println!(
+            "mean {mean} ns   p50 {}   p95 {}   p99 {}   max {}",
+            at(50),
+            at(95),
+            at(99),
+            samples[samples.len() - 1]
+        );
+    }
+
     /// Render the card to BMP files without a window, for screenshots and for
     /// checking the layout on a machine that is not running Windows.
-    fn preview(path: &str, now: i64, scale: f32, zone: Zone) {
+    fn preview(path: &str, now: i64, scale: f32, zone: Zone, twelve: bool) {
+        let mut surface = Surface::default();
         for dark in [true, false] {
-            let model = build_model(now, zone, dark, None, true, false);
-            let Some(card) = paint::render(&model, scale) else {
+            let model = build_model(now, zone, dark, None, true, false, twelve);
+            let Some(card) = paint::paint(&mut surface, &model, scale) else {
                 eprintln!("could not render the card");
                 return;
             };
@@ -904,7 +1035,6 @@ mod win {
             } else {
                 eprintln!("could not write {file}");
             }
-            card.destroy();
         }
     }
 
@@ -1046,17 +1176,75 @@ mod win {
         }
     }
 
-    fn autostart_enabled() -> bool {
+    /// The path currently registered to start with Windows, if any.
+    ///
+    /// The Run value holds an absolute path, so knowing that it merely exists
+    /// is not enough: after the user unpacks a new version somewhere else, the
+    /// old entry keeps pointing at the old file — or at nothing, if that file
+    /// was deleted, in which case Windows fails silently at login.
+    fn autostart_path() -> Option<String> {
         unsafe {
-            RegGetValueW(
+            let key = wide(RUN_KEY);
+            let value = wide(RUN_VALUE);
+            let mut size: u32 = 0;
+            if RegGetValueW(
                 HKEY_CURRENT_USER,
-                wide(RUN_KEY).as_ptr(),
-                wide(RUN_VALUE).as_ptr(),
+                key.as_ptr(),
+                value.as_ptr(),
                 RRF_RT_REG_SZ,
                 null_mut(),
                 null_mut(),
+                &mut size,
+            ) != ERROR_SUCCESS
+                || size == 0
+            {
+                return None;
+            }
+            let mut data = vec![0u8; size as usize];
+            if RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
                 null_mut(),
-            ) == ERROR_SUCCESS
+                data.as_mut_ptr() as *mut c_void,
+                &mut size,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            // REG_SZ is UTF-16LE with a trailing NUL. Decoded by hand rather
+            // than by casting the buffer to u16, which would be unaligned.
+            let mut units: Vec<u16> = Vec::with_capacity(data.len() / 2);
+            let mut at = 0;
+            while at + 1 < data.len() {
+                let unit = u16::from_le_bytes([data[at], data[at + 1]]);
+                if unit == 0 {
+                    break;
+                }
+                units.push(unit);
+                at += 2;
+            }
+            let text = String::from_utf16_lossy(&units);
+            let path = text.trim().trim_matches('"').trim();
+            (!path.is_empty()).then(|| path.to_string())
+        }
+    }
+
+    fn autostart_enabled() -> bool {
+        autostart_path().is_some()
+    }
+
+    /// Point the Run entry at this copy if it currently names another one.
+    ///
+    /// This is what makes "download a new version, keep autostart on" behave the
+    /// way people expect: the first time the new build runs, it claims the entry
+    /// and the next login starts the new build.
+    fn adopt_autostart(exe: &str) {
+        if let Some(stored) = autostart_path() {
+            if !stored.eq_ignore_ascii_case(exe) {
+                set_autostart(exe, true);
+            }
         }
     }
 
@@ -1119,22 +1307,61 @@ mod win {
     // ----------------------------------------------------------------------
     // Drawing the tray icon
 
-    /// A 32 px dot: a soft halo with the solid dot on top, both in one colour.
-    /// Drawn by supersampling in code so the binary carries no image assets and
-    /// the icon needs no GDI+ or Direct2D. Called twice at startup.
-    fn draw_dot(rgb: (u8, u8, u8)) -> HICON {
-        const SIZE: i32 = 32;
-        const SAMPLES: u32 = 4;
-        const HALO_RADIUS: f64 = 14.0;
-        const DOT_RADIUS: f64 = 8.0;
-        const CENTRE: f64 = SIZE as f64 / 2.0;
-        const HALO_ALPHA: f64 = 70.0;
+    // ----------------------------------------------------------------------
+    // Icons
 
+    /// The project's whale, as bare alpha masks rasterised from
+    /// `whale_logo.svg` by `windows/tools/make-icons.py`.
+    ///
+    /// Masks rather than finished icons: 6 KB for every tray size instead of
+    /// ~172 KB of pre-coloured .ico files, and the colour can be chosen at
+    /// runtime, so the mark turns green/red and follows the taskbar's light or
+    /// dark theme without another copy of the artwork per combination.
+    const TRAY_MASKS: &[(i32, &[u8])] = &[
+        (16, include_bytes!("../assets/whale-16.mask")),
+        (20, include_bytes!("../assets/whale-20.mask")),
+        (24, include_bytes!("../assets/whale-24.mask")),
+        (32, include_bytes!("../assets/whale-32.mask")),
+        (40, include_bytes!("../assets/whale-40.mask")),
+        (48, include_bytes!("../assets/whale-48.mask")),
+    ];
+
+    /// The exe/window icon has to be a real .ico: Explorer and Alt-Tab read it
+    /// out of the PE resources, which `build.rs` bakes in.
+    const APP_ICON: &[u8] = include_bytes!("../assets/app.ico");
+
+    /// Green off-peak, red peak, in the two palettes `stylesheet.css` uses.
+    fn whale_rgb(peak: bool, dark: bool) -> (u8, u8, u8) {
+        match (peak, dark) {
+            (true, true) => (0xFF, 0x7B, 0x72),
+            (true, false) => (0xCF, 0x22, 0x2E),
+            (false, true) => (0x57, 0xE3, 0x89),
+            (false, false) => (0x1A, 0x7F, 0x37),
+        }
+    }
+
+    /// The mask closest to `want`, preferring the largest one that still fits
+    /// so a downscale is never worse than necessary.
+    fn tray_mask(want: i32) -> (i32, &'static [u8]) {
+        let mut best = TRAY_MASKS[0];
+        for frame in TRAY_MASKS {
+            if frame.0 <= want {
+                best = *frame;
+            }
+        }
+        if want < TRAY_MASKS[0].0 {
+            best = TRAY_MASKS[0];
+        }
+        best
+    }
+
+    /// Tint an alpha mask into a single-size HICON.
+    fn icon_from_mask(alpha: &[u8], size: i32, rgb: (u8, u8, u8)) -> HICON {
         unsafe {
             let header = BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: SIZE,
-                biHeight: -SIZE, // top-down rows
+                biWidth: size,
+                biHeight: -size, // top-down rows
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB,
@@ -1153,58 +1380,27 @@ mod win {
                     rgbReserved: 0,
                 }],
             };
-
             let mut bits: *mut c_void = null_mut();
-            let colour: windows_sys::Win32::Graphics::Gdi::HBITMAP =
+            let colour: HBITMAP =
                 CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if colour.is_null() || bits.is_null() {
                 return null_mut();
             }
 
             let pixels =
-                std::slice::from_raw_parts_mut(bits as *mut u8, (SIZE * SIZE * 4) as usize);
-            let samples = (SAMPLES * SAMPLES) as f64;
-            for y in 0..SIZE {
-                for x in 0..SIZE {
-                    let mut halo = 0u32;
-                    let mut dot = 0u32;
-                    for sy in 0..SAMPLES {
-                        for sx in 0..SAMPLES {
-                            let fx = x as f64 + (sx as f64 + 0.5) / SAMPLES as f64;
-                            let fy = y as f64 + (sy as f64 + 0.5) / SAMPLES as f64;
-                            let dx = fx - CENTRE;
-                            let dy = fy - CENTRE;
-                            let d2 = dx * dx + dy * dy;
-                            if d2 <= HALO_RADIUS * HALO_RADIUS {
-                                halo += 1;
-                            }
-                            if d2 <= DOT_RADIUS * DOT_RADIUS {
-                                dot += 1;
-                            }
-                        }
-                    }
-
-                    let halo_alpha = HALO_ALPHA * halo as f64 / samples;
-                    let dot_alpha = 255.0 * dot as f64 / samples;
-                    let alpha = dot_alpha + halo_alpha * (1.0 - dot_alpha / 255.0);
-
-                    let index = ((y * SIZE + x) * 4) as usize;
-                    if alpha < 0.5 {
-                        pixels[index..index + 4].fill(0);
-                        continue;
-                    }
-                    pixels[index] = rgb.2; // B
-                    pixels[index + 1] = rgb.1; // G
-                    pixels[index + 2] = rgb.0; // R
-                    pixels[index + 3] = alpha.round() as u8;
-                }
+                std::slice::from_raw_parts_mut(bits as *mut u8, (size * size * 4) as usize);
+            for (i, &a) in alpha.iter().take((size * size) as usize).enumerate() {
+                let o = i * 4;
+                pixels[o] = rgb.2; // B
+                pixels[o + 1] = rgb.1; // G
+                pixels[o + 2] = rgb.0; // R
+                pixels[o + 3] = a;
             }
 
-            // A 1 bpp mask has four bytes per 32 px row. Zero means "use the
-            // colour bitmap", and passing a defined buffer avoids whatever
-            // CreateBitmap(NULL) would leave behind.
-            let mask_bits = [0u8; (SIZE as usize) * 4];
-            let mask = CreateBitmap(SIZE, SIZE, 1, 1, mask_bits.as_ptr() as *const c_void);
+            // 1 bpp AND mask, four bytes per 32 px row; zero means "use alpha".
+            let mask_row = (((size + 31) / 32) * 4) as usize;
+            let mask_bits = vec![0u8; mask_row * size as usize];
+            let mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr() as *const c_void);
             let icon_info = ICONINFO {
                 fIcon: 1,
                 xHotspot: 0,
@@ -1214,10 +1410,80 @@ mod win {
             };
             let icon = CreateIconIndirect(&icon_info);
 
-            // The icon owns its copies, so the bitmaps can go now.
+            // The icon keeps its own copy, so both bitmaps go now.
             DeleteObject(colour);
             DeleteObject(mask);
             icon
+        }
+    }
+
+    /// The tray icon, rebuilt only when its size, state or theme changes.
+    ///
+    /// One HICON is alive at a time: at 100 % scaling the tray wants 16 px, so
+    /// building all four colour variants up front would waste three icons and
+    /// leave them looking soft at any other DPI.
+    struct TrayIcon {
+        current: HICON,
+        state: Option<(bool, bool, i32)>,
+    }
+
+    impl TrayIcon {
+        fn new() -> TrayIcon {
+            TrayIcon {
+                current: null_mut(),
+                state: None,
+            }
+        }
+
+        fn get(&mut self, peak: bool, dark: bool) -> HICON {
+            let want = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+            let key = (peak, dark, want);
+            if self.state == Some(key) && !self.current.is_null() {
+                return self.current;
+            }
+            let (size, alpha) = tray_mask(want);
+            let fresh = icon_from_mask(alpha, size, whale_rgb(peak, dark));
+            if fresh.is_null() {
+                // Keep the old icon rather than blanking the tray.
+                return self.current;
+            }
+            if !self.current.is_null() {
+                unsafe { DestroyIcon(self.current) };
+            }
+            self.current = fresh;
+            self.state = Some(key);
+            fresh
+        }
+
+        fn destroy(&mut self) {
+            if !self.current.is_null() {
+                unsafe { DestroyIcon(self.current) };
+                self.current = null_mut();
+            }
+            self.state = None;
+        }
+    }
+
+    /// The icon Windows shows for the window and in Alt-Tab / the taskbar.
+    fn app_icon(cx: i32, cy: i32) -> HICON {
+        unsafe {
+            let offset = LookupIconIdFromDirectoryEx(APP_ICON.as_ptr(), 1, cx, cy, LR_DEFAULTCOLOR);
+            if offset <= 0 {
+                return null_mut();
+            }
+            let start = offset as usize;
+            if start >= APP_ICON.len() {
+                return null_mut();
+            }
+            CreateIconFromResourceEx(
+                APP_ICON.as_ptr().add(start),
+                (APP_ICON.len() - start) as u32,
+                1,
+                0x0003_0000, // RT_ICON version
+                cx,
+                cy,
+                LR_DEFAULTCOLOR,
+            )
         }
     }
 

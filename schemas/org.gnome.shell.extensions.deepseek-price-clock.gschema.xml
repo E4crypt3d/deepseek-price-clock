@@ -11,6 +11,15 @@
       <summary>Display timezone</summary>
       <description>Whether times are shown in local time or UTC.</description>
     </key>
+    <key name="time-format" type="s">
+      <choices>
+        <choice value="24h"/>
+        <choice value="12h"/>
+      </choices>
+      <default>'24h'</default>
+      <summary>Clock format</summary>
+      <description>Whether times are shown as 24-hour (15:00) or 12-hour (3:00 PM).</description>
+    </key>
     <key name="notify" type="b">
       <default>false</default>
       <summary>Notify on price flips</summary>

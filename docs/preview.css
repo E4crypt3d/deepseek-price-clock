@@ -340,3 +340,7 @@ body {
     color: var(--muted);
     text-align: center;
 }
+
+/* Zone caption and the 24h/12h pills share the second header row. */
+.zone-row { margin-top: 2px; }
+.zone-row .zone { flex: 1; margin-top: 0; }

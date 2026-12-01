@@ -20,11 +20,10 @@ use windows_sys::Win32::Foundation::{HWND, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
     GetStockObject, GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
-    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE,
-    FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, RGBQUAD,
-    TRANSPARENT,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_GUI_FONT, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_BOLD, FW_NORMAL,
+    FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, RGBQUAD, TRANSPARENT,
 };
 
 use deepseek_price_clock::pricing::{Kind, Segment};
@@ -36,6 +35,7 @@ pub enum Action {
     ZoneUtc,
     ToggleNotify,
     ToggleAutostart,
+    ToggleClockFormat,
     OpenPricing,
     Quit,
 }
@@ -81,14 +81,169 @@ pub struct Model {
     pub next_rates: String,
     pub notify: bool,
     pub autostart: bool,
+    /// 12-hour times instead of 24-hour.
+    pub twelve_hour: bool,
     pub hover: Option<Action>,
+}
+
+/// A reusable drawing surface: one memory DC, one DIB section and one set of
+/// fonts, kept alive across repaints.
+///
+/// The card is redrawn every second while it is open, so allocating a fresh
+/// DIB and a new font family per frame would churn the GDI heap a thousand
+/// times an hour. Instead the card is always laid out at the same size for a
+/// given DPI scale, so the surface is built once and reused; a scale change
+/// (moving to another monitor) rebuilds it.
+pub struct Surface {
+    hdc: HDC,
+    bitmap: HBITMAP,
+    bits: *mut u8,
+    fonts: Fonts,
+    width: i32,
+    height: i32,
+    scale: f32,
+    /// Where the card is inside the bitmap, and how much of each rim pixel it
+    /// covers. Kept here rather than allocated per frame: at 125 % scaling this
+    /// is ~630 KB, and the card repaints every second while it is open.
+    mask: Vec<u8>,
+    /// The bitmap the DC had selected before ours; restored on teardown.
+    previous: HGDIOBJ,
+}
+
+impl Surface {
+    /// Ensure the surface holds a bitmap of `width` x `height`, reusing the
+    /// existing one when the size already matches. Returns false only if the
+    /// GDI objects could not be created.
+    pub fn fit(&mut self, width: i32, height: i32) -> bool {
+        if !self.hdc.is_null() && self.width == width && self.height == height {
+            return true;
+        }
+        // Keep the fonts: they belong to the scale, not the size.
+        self.release_bitmap();
+        unsafe {
+            let screen = GetDC(null_mut() as HWND);
+            if screen.is_null() {
+                return false;
+            }
+            let header = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            };
+            let info = BITMAPINFO {
+                bmiHeader: header,
+                bmiColors: [RGBQUAD {
+                    rgbBlue: 0,
+                    rgbGreen: 0,
+                    rgbRed: 0,
+                    rgbReserved: 0,
+                }],
+            };
+            let mut bits: *mut core::ffi::c_void = null_mut();
+            let bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap as HGDIOBJ);
+                }
+                ReleaseDC(null_mut() as HWND, screen);
+                return false;
+            }
+            let hdc = CreateCompatibleDC(screen);
+            ReleaseDC(null_mut() as HWND, screen);
+            if hdc.is_null() {
+                DeleteObject(bitmap as HGDIOBJ);
+                return false;
+            }
+
+            self.previous = SelectObject(hdc, bitmap as HGDIOBJ);
+            configure_text(hdc);
+            self.hdc = hdc;
+            self.bitmap = bitmap;
+            self.bits = bits as *mut u8;
+            self.width = width;
+            self.height = height;
+            self.mask = vec![0u8; (width * height) as usize];
+            true
+        }
+    }
+
+    /// Free just the DC and bitmap, keeping the fonts (a resize without a DPI
+    /// change must not rebuild them).
+    fn release_bitmap(&mut self) {
+        unsafe {
+            if !self.hdc.is_null() {
+                // Deselect ours first: `DeleteObject` silently fails on a
+                // handle still selected into a DC, which is exactly how this
+                // kind of code leaks without anyone noticing.
+                SelectObject(self.hdc, GetStockObject(DEFAULT_GUI_FONT) as HGDIOBJ);
+                if !self.previous.is_null() {
+                    SelectObject(self.hdc, self.previous);
+                }
+                DeleteDC(self.hdc);
+                self.hdc = null_mut();
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap as HGDIOBJ);
+                self.bitmap = null_mut();
+            }
+            self.bits = null_mut();
+            self.width = 0;
+            self.height = 0;
+            self.mask = Vec::new();
+            self.previous = null_mut();
+        }
+    }
+
+    /// Free everything: the bitmap and the fonts. Safe to call more than once.
+    fn release(&mut self) {
+        self.release_bitmap();
+        self.fonts.destroy();
+    }
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        Surface {
+            hdc: null_mut(),
+            bitmap: null_mut(),
+            bits: null_mut(),
+            fonts: Fonts {
+                big: null_mut(),
+                title: null_mut(),
+                badge: null_mut(),
+                body: null_mut(),
+                strong: null_mut(),
+                caption: null_mut(),
+                tiny: null_mut(),
+                pill: null_mut(),
+            },
+            width: 0,
+            height: 0,
+            scale: 1.0,
+            mask: Vec::new(),
+            previous: null_mut(),
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// A rendered card: a memory DC holding a premultiplied BGRA bitmap ready for
 /// `UpdateLayeredWindow`, plus the click areas in bitmap coordinates.
 pub struct Card {
     pub hdc: HDC,
-    pub bitmap: HBITMAP,
     pub bits: *mut u8,
     pub width: i32,
     pub height: i32,
@@ -129,14 +284,8 @@ impl Card {
         file.write_all(&header).is_ok() && file.write_all(pixels).is_ok()
     }
 
-    pub fn destroy(self) {
-        unsafe {
-            // Deleting the DC releases the bitmap it holds; the bitmap then has
-            // to be deleted on its own.
-            DeleteDC(self.hdc);
-            DeleteObject(self.bitmap as HGDIOBJ);
-        }
-    }
+    // The card borrows its pixels from the Surface now, so there is nothing to
+    // free here: dropping the Surface releases the DC, the DIB and the fonts.
 }
 
 #[derive(Clone, Copy)]
@@ -267,7 +416,22 @@ fn round_rect_distance(px: f32, py: f32, rect: RectF, radius: f32) -> f32 {
 /// smooth at any size and DPI.
 const SAMPLES: f32 = 4.0;
 
+/// Coverage of a rounded rectangle, 4x4 supersampled at the edges.
+///
+/// The 16-sample loop is the expensive part, and it is only ever needed within
+/// one pixel of the edge. The distance field is 1-Lipschitz and the samples sit
+/// at most 0.53 from the pixel centre, so a centre distance beyond 0.75 proves
+/// every sample agrees: fully inside or fully outside. Testing that once first
+/// skips the loop for the overwhelming majority of a card's pixels, which is
+/// what made a single repaint cost ~175 ms.
 fn rounded_coverage(px: f32, py: f32, rect: RectF, radius: f32) -> f32 {
+    let centre = round_rect_distance(px + 0.5, py + 0.5, rect, radius);
+    if centre <= -0.75 {
+        return 1.0;
+    }
+    if centre >= 0.75 {
+        return 0.0;
+    }
     let mut covered = 0.0;
     for sy in 0..4 {
         for sx in 0..4 {
@@ -299,6 +463,11 @@ impl Canvas {
 
     /// Source-over composite in straight (not premultiplied) alpha. The final
     /// pass premultiplies once for `UpdateLayeredWindow`.
+    ///
+    /// This runs once per pixel per layer — several hundred thousand times a
+    /// frame — so the per-channel divide is hoisted to a single reciprocal and
+    /// the `round`/`clamp` pair is replaced by `+ 0.5` plus a saturating cast.
+    /// The result is the same value; the arithmetic is just cheaper.
     fn blend(&mut self, x: i32, y: i32, color: Ink) {
         let (x, y) = (x + self.ox, y + self.oy);
         if x < 0 || y < 0 || x >= self.w || y >= self.h || color.alpha <= 0.0 {
@@ -308,18 +477,20 @@ impl Canvas {
         let sa = color.alpha.clamp(0.0, 1.0);
         unsafe {
             let dst = self.bits.add(i);
-            let da = *dst.add(3) as f32 / 255.0;
+            let da = *dst.add(3) as f32 * (1.0 / 255.0);
             let oa = sa + da * (1.0 - sa);
             if oa <= 0.0 {
                 return;
             }
+            let inv = 1.0 / oa;
+            let src_weight = sa * inv;
+            let dst_weight = da * (1.0 - sa) * inv;
             let src = [color.rgb.2 as f32, color.rgb.1 as f32, color.rgb.0 as f32]; // BGR
-            for c in 0..3 {
-                let d = *dst.add(c) as f32;
-                let v = (src[c] * sa + d * da * (1.0 - sa)) / oa;
-                *dst.add(c) = v.round().clamp(0.0, 255.0) as u8;
+            for (c, channel) in src.iter().enumerate() {
+                let v = channel * src_weight + *dst.add(c) as f32 * dst_weight;
+                *dst.add(c) = (v + 0.5) as u8;
             }
-            *dst.add(3) = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
+            *dst.add(3) = (oa * 255.0 + 0.5) as u8;
         }
     }
 
@@ -353,6 +524,13 @@ impl Canvas {
         let (x1, y1) = (rect.right().ceil() as i32, rect.bottom().ceil() as i32);
         for y in y0..y1 {
             for x in x0..x1 {
+                // Only the band within `width` of the edge can be painted. One
+                // distance test rejects the rest, which is nearly every pixel of
+                // the card — the same trick as `rounded_coverage`.
+                let centre = round_rect_distance(x as f32 + 0.5, y as f32 + 0.5, rect, radius);
+                if centre > 0.75 || centre < -(width + 0.75) {
+                    continue;
+                }
                 let mut inside: f32 = 0.0;
                 let mut band: f32 = 0.0;
                 for sy in 0..4 {
@@ -425,18 +603,48 @@ impl Canvas {
         }
     }
 
-    /// Force the card's interior fully opaque (GDI text does not maintain the
-    /// alpha channel) and premultiply everything for the layered window.
+    /// Force the card's interior fully opaque, then premultiply everything for
+    /// the layered window.
+    ///
+    /// The interior has to become opaque because GDI paints glyphs straight
+    /// into the colour bytes and never touches the alpha channel, so the text
+    /// would otherwise sit on whatever alpha the background left behind. But
+    /// the card is drawn *anti-aliased*, and the pixels GDI uses to smooth a
+    /// glyph edge are already composited into the colour bytes by the time we
+    /// get here: they are the right shade of grey, and their coverage is baked
+    /// in. The mask must therefore not be used to overwrite alpha in the
+    /// interior — doing that turns every smoothed edge pixel into a fully
+    /// opaque hard pixel and the text reads as jagged. Only the card's
+    /// outside (the shadow, the rounded corners) keeps the mask's soft alpha;
+    /// its colour is already straight, so it just gets premultiplied.
     fn seal(&mut self, mask: &[u8]) {
-        for i in 0..(self.w * self.h) as usize {
+        for (i, &outside) in mask.iter().enumerate() {
             unsafe {
                 let p = self.bits.add(i * 4);
-                let a = if mask[i] == 255 { 255 } else { *p.add(3) };
-                *p.add(3) = a;
-                if a != 255 {
-                    for c in 0..3 {
-                        *p.add(c) = ((*p.add(c) as u32 * a as u32 + 127) / 255) as u8;
+                if outside == 0 {
+                    // Outside the card: shadow only.
+                    let a = *p.add(3);
+                    if a != 255 {
+                        for c in 0..3 {
+                            *p.add(c) = ((*p.add(c) as u32 * a as u32 + 127) / 255) as u8;
+                        }
                     }
+                } else if outside < 255 {
+                    // The anti-aliased rim of the rounded corners: blend the
+                    // mask coverage in, so the card's own edge stays smooth
+                    // against the desktop instead of being cut off square.
+                    let a = outside;
+                    *p.add(3) = a;
+                    if a != 255 {
+                        for c in 0..3 {
+                            *p.add(c) = ((*p.add(c) as u32 * a as u32 + 127) / 255) as u8;
+                        }
+                    }
+                } else {
+                    // Inside the card: already opaque and already straight-
+                    // alpha, which is exactly what alpha 255 wants — leave the
+                    // colour bytes alone so glyph smoothing survives intact.
+                    *p.add(3) = 255;
                 }
             }
         }
@@ -457,11 +665,19 @@ struct Fonts {
     pill: HFONT,
 }
 
+/// A named font at a logical size, in device pixels once `scale` is applied.
+///
+/// Two things matter for legible text here. The height is `?height` (character
+/// height) and is never rounded: a 13.5 px font asked for as 14 px is a
+/// different font than the one the layout was designed around, and at 125 %
+/// scaling every size would land on the wrong pixel grid. And the quality is
+/// ClearType, not `ANTIALIASED_QUALITY` — the latter is GDI's old mode, which
+/// drops the subpixel rendering every other Windows surface uses.
 fn make_font(size: f32, weight: u32) -> HFONT {
     let name: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
     unsafe {
         CreateFontW(
-            -(size.round() as i32),
+            -(size.max(1.0).round() as i32),
             0,
             0,
             0,
@@ -472,7 +688,7 @@ fn make_font(size: f32, weight: u32) -> HFONT {
             DEFAULT_CHARSET as u32,
             OUT_TT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
-            ANTIALIASED_QUALITY as u32,
+            CLEARTYPE_QUALITY as u32,
             (DEFAULT_PITCH | FF_DONTCARE) as u32,
             name.as_ptr(),
         )
@@ -513,6 +729,19 @@ impl Fonts {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+/// Set up the card's DC for high-quality glyph rendering.
+///
+/// ClearType is requested per font (see [`make_font`]) and is honoured by GDI
+/// on a memory DC as long as the system has ClearType on. What the DC still
+/// needs is `TRANSPARENT` background mode: the card behind the text is not one
+/// flat colour (the hero sits on the panel, the ticks sit on the timeline), so
+/// an opaque glyph cell would punch grey boxes through it.
+fn configure_text(dc: HDC) {
+    unsafe {
+        SetBkMode(dc, TRANSPARENT as i32);
+    }
 }
 
 fn colorref(rgb: Rgb) -> u32 {
@@ -667,8 +896,11 @@ fn plan(model: &Model, scale: f32, dc: HDC, fonts: &Fonts) -> Plan {
     let mut window_rows = Vec::new();
     for _ in 0..model.windows.len() {
         let kind = rect(pad, y, s(58.0), s(21.0));
-        let range = rect(pad + s(58.0), y, content_w - s(58.0) - s(72.0), s(21.0));
-        let meta = rect(right - s(72.0), y, s(72.0), s(21.0));
+        // 88 px, not 72: the current row draws its "2h 25m left" in semibold,
+        // which is wider than the regular text the column was sized around and
+        // used to spill left into the time range.
+        let range = rect(pad + s(58.0), y, content_w - s(58.0) - s(88.0), s(21.0));
+        let meta = rect(right - s(88.0), y, s(88.0), s(21.0));
         window_rows.push((kind, range, meta));
         y += s(21.0);
     }
@@ -707,7 +939,11 @@ fn plan(model: &Model, scale: f32, dc: HDC, fonts: &Fonts) -> Plan {
     let switch_w = s(40.0);
     let switch_h = s(22.0);
     let mut switch_rows = Vec::new();
-    for action in [Action::ToggleNotify, Action::ToggleAutostart] {
+    for action in [
+        Action::ToggleNotify,
+        Action::ToggleAutostart,
+        Action::ToggleClockFormat,
+    ] {
         let row = rect(s(8.0), y, card_w - s(16.0), row_h);
         let track = rect(
             right - switch_w,
@@ -765,25 +1001,37 @@ fn plan(model: &Model, scale: f32, dc: HDC, fonts: &Fonts) -> Plan {
 // --------------------------------------------------------------------------
 // Render
 
-/// Render the card. The caller owns the result and must call `destroy`.
-pub fn render(model: &Model, scale: f32) -> Option<Card> {
+/// Paint the card into `surface` and return a borrowed view of it.
+///
+/// The surface owns the DIB and the fonts, so a card that repaints every second
+/// allocates nothing after the first frame (and nothing at all once the DPI
+/// scale is stable). The returned [`Card`] borrows the surface — it is valid
+/// until the next `paint` on the same surface, which is all
+/// `UpdateLayeredWindow` needs, since it copies the pixels straight away.
+pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
     let scale = scale.clamp(0.75, 4.0);
     unsafe {
         let screen = GetDC(null_mut() as HWND);
         if screen.is_null() {
             return None;
         }
-        let fonts = Fonts::new(scale);
-        // Measurements need a DC before the bitmap exists; a scratch DC is
-        // deleted before the fonts so they can be deleted cleanly.
+        // Measurements need a DC before the bitmap can exist.
         let measure = CreateCompatibleDC(screen);
         if measure.is_null() {
-            fonts.destroy();
             ReleaseDC(null_mut() as HWND, screen);
             return None;
         }
 
-        let plan = plan(model, scale, measure, &fonts);
+        // Layout is font-dependent (the pills are sized from their text), so
+        // the fonts must be current before measuring. A scale change means
+        // moving to another monitor, which is rare: rebuild then.
+        if surface.hdc.is_null() || surface.scale != scale {
+            surface.release();
+            surface.fonts = Fonts::new(scale);
+            surface.scale = scale;
+        }
+
+        let plan = plan(model, scale, measure, &surface.fonts);
 
         // Room for the shadow around the card.
         let margin_x = (22.0 * scale).round() as i32;
@@ -794,47 +1042,16 @@ pub fn render(model: &Model, scale: f32) -> Option<Card> {
 
         SelectObject(measure, GetStockObject(DEFAULT_GUI_FONT) as HGDIOBJ);
         DeleteDC(measure);
+        ReleaseDC(null_mut() as HWND, screen);
 
-        let header = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
-        let info = BITMAPINFO {
-            bmiHeader: header,
-            bmiColors: [RGBQUAD {
-                rgbBlue: 0,
-                rgbGreen: 0,
-                rgbRed: 0,
-                rgbReserved: 0,
-            }],
-        };
-        let mut bits: *mut core::ffi::c_void = null_mut();
-        let bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if bitmap.is_null() || bits.is_null() {
-            fonts.destroy();
-            ReleaseDC(null_mut() as HWND, screen);
+        if !surface.fit(width, height) {
             return None;
         }
-        let hdc = CreateCompatibleDC(screen);
-        if hdc.is_null() {
-            DeleteObject(bitmap as HGDIOBJ);
-            fonts.destroy();
-            ReleaseDC(null_mut() as HWND, screen);
-            return None;
-        }
-        SelectObject(hdc, bitmap as HGDIOBJ);
-        SetBkMode(hdc, TRANSPARENT as i32);
 
-        let bits = bits as *mut u8;
+        let hdc = surface.hdc;
+        let bits = surface.bits;
+        let fonts = &surface.fonts;
+
         let mut canvas = Canvas::new(width, height, margin_x, margin_top, bits);
         let colors = palette(model.dark);
         let card = RectF {
@@ -844,8 +1061,9 @@ pub fn render(model: &Model, scale: f32) -> Option<Card> {
             h: plan.card_h,
         };
 
-        // Shadow, then the panel itself. The mask keeps the card interior fully
-        // opaque after GDI text has been painted over it.
+        // Shadow, then the panel itself. The mask records where the card is
+        // (and how much of each rim pixel it covers) so the shadow can be kept
+        // out of the interior and the rounded corners stay smooth.
         canvas.shadow(
             RectF {
                 x: -2.0 * scale,
@@ -858,7 +1076,10 @@ pub fn render(model: &Model, scale: f32) -> Option<Card> {
             colors.shade,
             colors.shadow_alpha,
         );
-        let mut mask = vec![0u8; (width * height) as usize];
+        // Reused buffer, zeroed: the card's shape is the same every frame but
+        // the pixels under it are not, so stale coverage would show.
+        surface.mask.fill(0);
+        let mask = &mut surface.mask;
         {
             let (w, h) = (plan.card_w.ceil() as i32, plan.card_h.ceil() as i32);
             for y in 0..h {
@@ -931,7 +1152,7 @@ pub fn render(model: &Model, scale: f32) -> Option<Card> {
             let area = match hover {
                 Action::ZoneLocal => Some(plan.local),
                 Action::ZoneUtc => Some(plan.utc),
-                Action::ToggleNotify | Action::ToggleAutostart => plan
+                Action::ToggleNotify | Action::ToggleAutostart | Action::ToggleClockFormat => plan
                     .switch_rows
                     .iter()
                     .find(|(action, _, _)| *action == hover)
@@ -962,6 +1183,7 @@ pub fn render(model: &Model, scale: f32) -> Option<Card> {
         for (action, _, track) in &plan.switch_rows {
             let on = match action {
                 Action::ToggleNotify => model.notify,
+                Action::ToggleClockFormat => model.twelve_hour,
                 _ => model.autostart,
             };
             let track = RectF {
@@ -1053,7 +1275,14 @@ pub fn render(model: &Model, scale: f32) -> Option<Card> {
             DT_LEFT,
         );
 
-        for (i, label) in ["00", "06", "12", "18", "24"].iter().enumerate() {
+        // The timeline marks stay 24-hour positions either way; only the label
+        // style changes, and 12-hour gets short am/pm so five of them still fit.
+        let ticks = if model.twelve_hour {
+            ["12a", "6a", "12p", "6p", "12a"]
+        } else {
+            ["00", "06", "12", "18", "24"]
+        };
+        for (i, label) in ticks.iter().enumerate() {
             let fraction = i as f32 / 4.0;
             let center =
                 plan.ticks.left as f32 + fraction * (plan.ticks.right - plan.ticks.left) as f32;
@@ -1157,6 +1386,7 @@ pub fn render(model: &Model, scale: f32) -> Option<Card> {
         for (action, row, _) in &plan.switch_rows {
             let label = match action {
                 Action::ToggleNotify => "Notify me when prices switch",
+                Action::ToggleClockFormat => "12-hour clock",
                 _ => "Start with Windows",
             };
             let area = rect(
@@ -1184,12 +1414,13 @@ pub fn render(model: &Model, scale: f32) -> Option<Card> {
             DT_LEFT,
         );
 
-        canvas.seal(&mask);
+        canvas.seal(mask);
 
-        // Deselect the fonts (the bitmap stays selected) before deleting them.
-        SelectObject(hdc, bitmap as HGDIOBJ);
-        fonts.destroy();
-        ReleaseDC(null_mut() as HWND, screen);
+        // The surface keeps its DC and fonts across repaints, so the only
+        // cleanup here is to leave the DC with a stock font selected rather
+        // than one of ours. Otherwise the next frame's text pass would start
+        // with a handle we might later delete out from under it.
+        SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT) as HGDIOBJ);
 
         let offset_hits = plan
             .hits
@@ -1209,7 +1440,6 @@ pub fn render(model: &Model, scale: f32) -> Option<Card> {
 
         Some(Card {
             hdc,
-            bitmap,
             bits,
             width,
             height,

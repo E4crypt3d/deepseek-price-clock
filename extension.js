@@ -29,7 +29,19 @@ import {
 // A flip older than this when the shell notices it (laptop asleep) is skipped
 // rather than announced late.
 const NOTIFY_GRACE_MS = 5 * 60000;
-const RATES_URL = 'https://deepakness.com/deepseek/';
+// DeepSeek's own pricing docs — the same page the Windows build opens.
+const RATES_URL = 'https://api-docs.deepseek.com/quick_start/pricing';
+
+// Only touch a style class when it actually changes. Every add/remove makes
+// St recompute the style, and the tick used to do five of them per row per
+// second whether or not the value had moved.
+function setClass(actor, name, on) {
+    const has = actor.has_style_class_name(name);
+    if (on && !has)
+        actor.add_style_class_name(name);
+    else if (!on && has)
+        actor.remove_style_class_name(name);
+}
 
 function pad(n) {
     return String(n).padStart(2, '0');
@@ -67,20 +79,29 @@ function durationLabel(ms) {
     return rest ? `${hours}h ${rest}m` : `${hours}h`;
 }
 
-function timeLabel(date, utc) {
+// 24-hour ("15:00") or 12-hour ("3:00 PM"), from the menu's own toggle rather
+// than the locale, so the two builds read the same way.
+function clockFormat(date, utc, twelve) {
     const secs = Math.floor(date.getTime() / 1000);
     const dt = utc
         ? GLib.DateTime.new_from_unix_utc(secs)
         : GLib.DateTime.new_from_unix_local(secs);
-    return dt.format('%H:%M');
+    return twelve
+        ? dt.format('%I:%M %p').replace(/^0/, '')
+        : dt.format('%H:%M');
 }
 
-function dayTimeLabel(date, utc) {
+function timeLabel(date, utc, twelve) {
+    return clockFormat(date, utc, twelve);
+}
+
+function dayTimeLabel(date, utc, twelve) {
     const secs = Math.floor(date.getTime() / 1000);
     const dt = utc
         ? GLib.DateTime.new_from_unix_utc(secs)
         : GLib.DateTime.new_from_unix_local(secs);
-    return dt.format('%a %H:%M');
+    const weekday = dt.format('%a');
+    return `${weekday} ${clockFormat(date, utc, twelve)}`;
 }
 
 function sameDay(a, b, utc) {
@@ -93,14 +114,17 @@ function sameDay(a, b, utc) {
 }
 
 // "Sat 04:00" when the flip crosses midnight, plain time otherwise.
-function flipLabel(date, from, utc) {
-    return sameDay(date, from, utc) ? timeLabel(date, utc) : dayTimeLabel(date, utc);
+function flipLabel(date, from, utc, twelve) {
+    return sameDay(date, from, utc)
+        ? timeLabel(date, utc, twelve)
+        : dayTimeLabel(date, utc, twelve);
 }
 
 export default class DeepSeekPriceClockExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._zone = this._settings.get_string('timezone') === 'utc' ? 'utc' : 'local';
+        this._twelve = this._settings.get_string('time-format') === '12h';
         this._lastKind = this._settings.get_string('last-kind');
         this._timeoutId = null;
         this._windowRows = [];
@@ -169,6 +193,15 @@ export default class DeepSeekPriceClockExtension extends Extension {
     }
 
     _buildMenu() {
+        this._menuOpen = false;
+        this._button.menu.connect('open-state-changed', (_menu, open) => {
+            this._menuOpen = open;
+            // Refresh on open so the first frame shown is current, then stop
+            // doing menu work while it is closed.
+            if (open)
+                this._tick();
+        });
+
         this._buildHeader();
         this._buildHero();
         this._buildTimeline();
@@ -186,7 +219,7 @@ export default class DeepSeekPriceClockExtension extends Extension {
         });
         this._button.menu.addMenuItem(this._notifyItem);
 
-        const link = new PopupMenu.PopupMenuItem('Full price clock ↗');
+        const link = new PopupMenu.PopupMenuItem('DeepSeek pricing ↗');
         link.connect('activate', () => {
             Gio.AppInfo.launch_default_for_uri(RATES_URL, null);
         });
@@ -237,8 +270,31 @@ export default class DeepSeekPriceClockExtension extends Extension {
         row.add_child(toggles);
         box.add_child(row);
 
-        this._zoneLabel = new St.Label({style_class: 'dsc-zone'});
-        box.add_child(this._zoneLabel);
+        // Zone caption on the left, clock format on the right: the header row
+        // above is already carrying the title and the Local/UTC pills.
+        const subRow = new St.BoxLayout({x_expand: true, style_class: 'dsc-header-row'});
+        this._zoneLabel = new St.Label({
+            style_class: 'dsc-zone',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        subRow.add_child(this._zoneLabel);
+
+        const formats = new St.BoxLayout({style_class: 'dsc-toggle-group'});
+        this._formatButtons = {};
+        for (const [format, label] of [['24h', '24h'], ['12h', '12h']]) {
+            const btn = new St.Button({
+                label,
+                style_class: 'dsc-toggle',
+                can_focus: true,
+            });
+            btn.connect('clicked', () => this._setTimeFormat(format));
+            formats.add_child(btn);
+            this._formatButtons[format] = btn;
+        }
+        subRow.add_child(formats);
+        box.add_child(subRow);
+
         this._refreshZone();
     }
 
@@ -353,6 +409,13 @@ export default class DeepSeekPriceClockExtension extends Extension {
             if (active)
                 btn.add_style_class_name('dsc-toggle-active');
         }
+
+        for (const [format, btn] of Object.entries(this._formatButtons)) {
+            const active = (format === '12h') === this._twelve;
+            btn.remove_style_class_name('dsc-toggle-active');
+            if (active)
+                btn.add_style_class_name('dsc-toggle-active');
+        }
     }
 
     _offsetString() {
@@ -387,6 +450,16 @@ export default class DeepSeekPriceClockExtension extends Extension {
         this._tick();
     }
 
+    _setTimeFormat(format) {
+        const twelve = format === '12h';
+        if (twelve === this._twelve)
+            return;
+        this._twelve = twelve;
+        this._settings.set_string('time-format', twelve ? '12h' : '24h');
+        this._refreshZone();
+        this._tick();
+    }
+
     _tick() {
         if (!this._button)
             return;
@@ -398,19 +471,24 @@ export default class DeepSeekPriceClockExtension extends Extension {
 
         this._updateNotifications(now, win);
 
-        // Panel.
+        // Panel: always on screen, so this is the only part that has to be
+        // updated every second.
         this._panelLabel.text = `🐳 ${shortClock(remaining)}`;
-        this._panelLabel.remove_style_class_name('dsc-panel-peak');
-        this._panelLabel.remove_style_class_name('dsc-panel-off');
-        this._panelLabel.add_style_class_name(peak ? 'dsc-panel-peak' : 'dsc-panel-off');
+        setClass(this._panelLabel, 'dsc-panel-peak', peak);
+        setClass(this._panelLabel, 'dsc-panel-off', !peak);
+
+        // Everything past here is inside the popup. Doing it while the popup is
+        // closed meant relayouting hidden labels and repainting a hidden
+        // timeline every second for the whole uptime of the shell.
+        if (!this._menuOpen)
+            return;
 
         // Hero.
-        this._dot.remove_style_class_name('dsc-dot-peak');
-        this._dot.remove_style_class_name('dsc-dot-off');
-        this._dot.add_style_class_name(peak ? 'dsc-dot-peak' : 'dsc-dot-off');
+        setClass(this._dot, 'dsc-dot-peak', peak);
+        setClass(this._dot, 'dsc-dot-off', !peak);
         this._badgeLabel.text = peak ? 'Peak pricing' : 'Off-peak · half price';
         this._countLabel.text = `${clock(remaining / 1000)} left`;
-        this._untilLabel.text = `${peak ? 'Off-peak' : 'Peak'} starts ${flipLabel(win.end, now, this._utc)}`;
+        this._untilLabel.text = `${peak ? 'Off-peak' : 'Peak'} starts ${flipLabel(win.end, now, this._utc, this._twelve)}`;
 
         // Timeline.
         this._area.queue_repaint();
@@ -420,16 +498,13 @@ export default class DeepSeekPriceClockExtension extends Extension {
         const items = windowList(now, this._windowRows.length);
         items.forEach((item, i) => {
             const row = this._windowRows[i];
-            row.row.remove_style_class_name('dsc-win-peak');
-            row.row.remove_style_class_name('dsc-win-off');
-            row.row.remove_style_class_name('dsc-win-current');
-            row.row.add_style_class_name(item.kind === 'peak' ? 'dsc-win-peak' : 'dsc-win-off');
-            if (item.current)
-                row.row.add_style_class_name('dsc-win-current');
+            setClass(row.row, 'dsc-win-peak', item.kind === 'peak');
+            setClass(row.row, 'dsc-win-off', item.kind !== 'peak');
+            setClass(row.row, 'dsc-win-current', item.current);
             row.kind.text = item.kind === 'peak' ? 'Peak' : 'Off-peak';
             row.range.text = sameDay(item.start, item.end, this._utc)
-                ? `${timeLabel(item.start, this._utc)} – ${timeLabel(item.end, this._utc)}`
-                : `${dayTimeLabel(item.start, this._utc)} – ${dayTimeLabel(item.end, this._utc)}`;
+                ? `${timeLabel(item.start, this._utc, this._twelve)} – ${timeLabel(item.end, this._utc, this._twelve)}`
+                : `${dayTimeLabel(item.start, this._utc, this._twelve)} – ${dayTimeLabel(item.end, this._utc, this._twelve)}`;
             row.meta.text = item.current
                 ? `${awayLabel(item.end.getTime() - now.getTime())} left`
                 : durationLabel(item.end.getTime() - item.start.getTime());
@@ -446,7 +521,7 @@ export default class DeepSeekPriceClockExtension extends Extension {
         }
         const nextOf = MODELS.map(m => `${m.name} ${m[next].join(' / ')}`).join(' · ');
         this._nextRatesLabel.text =
-            `From ${flipLabel(win.end, now, this._utc)} · ${next === 'peak' ? 'peak' : 'off-peak'}: ${nextOf}`;
+            `From ${flipLabel(win.end, now, this._utc, this._twelve)} · ${next === 'peak' ? 'peak' : 'off-peak'}: ${nextOf}`;
     }
 
     _updateNotifications(now, win) {
@@ -464,7 +539,7 @@ export default class DeepSeekPriceClockExtension extends Extension {
             return;
 
         const peak = win.kind === 'peak';
-        const time = flipLabel(win.end, now, this._utc);
+        const time = flipLabel(win.end, now, this._utc, this._twelve);
         Main.notify(
             peak ? 'DeepSeek: peak pricing started' : 'DeepSeek: off-peak started (half price)',
             peak ? `Off-peak again ${time}` : `Half price until ${time}`
