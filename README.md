@@ -5,7 +5,7 @@
 # DeepSeek Price Clock
 
 A GNOME Shell extension and a Windows 11 tray clock for DeepSeek's peak and
-off-peak API pricing — the same rules and the same clock on both.
+off-peak API pricing: the same rules and the same clock on both.
 
 DeepSeek charges roughly half price when it is off-peak. This keeps that fact in
 sight: a whale and a countdown in the GNOME top bar, or the same whale in the
@@ -17,12 +17,13 @@ off-peak, red means peak, and both show how long is left.
 [Pricing rules](#pricing-rules-implemented) · [Tests](#tests) · [Files](#files) ·
 [Changelog](CHANGELOG.md)
 
-> **Credit:** all of the pricing logic, the peak/off-peak window model, the weekend
-> and Chinese-holiday rules and the rate table come from **[@deepakness](https://github.com/deepakness)**'s
-> browser extension [deepakness/deepseek-price-clock](https://github.com/deepakness/deepseek-price-clock).
-> That project is the original work; this repo is only a GNOME Shell port of it,
-> released under the same MIT licence with his copyright notice kept in
-> [`LICENSE`](LICENSE).
+> **Credit:** the pricing rules (the peak/off-peak window model, the weekend and
+> Chinese-holiday handling, and the rate table) are ported from
+> **[@deepakness](https://github.com/deepakness)**'s browser extension
+> [deepakness/deepseek-price-clock](https://github.com/deepakness/deepseek-price-clock),
+> where that work originated. Everything else here (the GNOME extension, the
+> Windows clock and the tests) is this project's own. MIT licensed, with the
+> original copyright notice kept in [`LICENSE`](LICENSE).
 
 ## Previews
 
@@ -49,8 +50,8 @@ off-peak, red means peak, and both show how long is left.
   </tr>
 </table>
 
-*Rendered from this repo's own styling and drawing code — `stylesheet.css` for
-GNOME and `windows/rust/src/paint.rs` for Windows — not live screenshots. Both
+*Rendered from this repo's own styling and drawing code (`stylesheet.css` for
+GNOME and `windows/rust/src/paint.rs` for Windows), not live screenshots. Both
 follow the system theme. The Windows renders use the build machine's fallback
 typeface; on Windows the card is drawn in Segoe UI.*
 
@@ -79,7 +80,16 @@ sessions.
 
 ## Install
 
-From a release bundle, no clone needed:
+One line, downloading the latest release and installing it. No browser, no
+unzipping:
+
+```bash
+curl -fsSL -o /tmp/dsc.zip \
+  "https://github.com/E4crypt3d/deepseek-price-clock/releases/latest/download/deepseek-price-clock@e4crypt3d.github.io.shell-extension.zip" \
+  && gnome-extensions install --force /tmp/dsc.zip
+```
+
+Or install a zip you already have:
 
 ```bash
 gnome-extensions install --force deepseek-price-clock@e4crypt3d.github.io.shell-extension.zip

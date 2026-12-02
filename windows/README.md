@@ -2,7 +2,7 @@
 
 The Windows 11 side of [deepseek-price-clock](https://github.com/E4crypt3d/deepseek-price-clock):
 a tray whale that opens the same price clock the GNOME extension puts in the top
-bar — a status dot, a live countdown, the 24-hour peak/off-peak timeline, the
+bar, with a status dot, a live countdown, the 24-hour peak/off-peak timeline, the
 next four windows and the current rates, in a rounded card that follows the
 Windows light or dark app theme.
 
@@ -191,8 +191,8 @@ the mark survives at 16 px: it fits the drawing's ink box to the cell, because
 the artwork is wider than it is tall and scaling the viewBox leaves it floating;
 and it dilates the outline slightly, because at icon sizes the strokes otherwise
 land around two pixels and read as wispy. It writes bare 8-bit alpha masks, one
-per tray size, which the app tints at startup — 6 KB for the whole set rather
-than ~170 KB of pre-coloured `.ico` files — and one icon is built for the DPI
+per tray size, which the app tints at startup. That is 6 KB for the whole set rather
+than ~170 KB of pre-coloured `.ico` files, and one icon is built for the DPI
 actually in use instead of four kept around in case.
 
 The exe carries a normal Windows version block, so right-click → **Properties** →
@@ -226,26 +226,8 @@ iterations 500
 mean 27966722 ns   p50 27539100   p95 30222800   p99 36204400   max 38192000
 ```
 
-The mode is behind the `bench` feature so the shipped binary does not carry it —
-it costs about 12 KB, mostly the timing and formatting code.
-
-## Measuring a repaint
-
-The card is the only thing in the app that repeats, so it is the only thing worth
-timing. `--bench` renders it in a loop and reports the distribution:
-
-```bash
-cargo build --release --target x86_64-pc-windows-gnu --features bench
-./deepseek-price-clock.exe --bench 500
-```
-
-```
-iterations 500
-mean 27966722 ns   p50 27539100   p95 30222800   p99 36204400   max 38192000
-```
-
-The mode is behind the `bench` feature so the shipped binary does not carry it —
-it costs about 12 KB, mostly the timing and formatting code.
+The mode is behind the `bench` feature so the shipped binary does not carry it.
+It costs about 12 KB, mostly the timing and formatting code.
 
 ## Notes
 
