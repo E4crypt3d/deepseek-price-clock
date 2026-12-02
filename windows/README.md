@@ -1,6 +1,6 @@
 # DeepSeek Price Clock for Windows 11
 
-The Windows 11 side of [deepseek-price-clock-gnome](https://github.com/E4crypt3d/deepseek-price-clock-gnome):
+The Windows 11 side of [deepseek-price-clock](https://github.com/E4crypt3d/deepseek-price-clock):
 a tray whale that opens the same price clock the GNOME extension puts in the top
 bar — a status dot, a live countdown, the 24-hour peak/off-peak timeline, the
 next four windows and the current rates, in a rounded card that follows the
@@ -60,8 +60,8 @@ Expand-Archive deepseek-price-clock-windows.zip -DestinationPath .
 cd windows
 
 # or from source
-git clone https://github.com/E4crypt3d/deepseek-price-clock-gnome.git
-cd deepseek-price-clock-gnome\windows
+git clone https://github.com/E4crypt3d/deepseek-price-clock.git
+cd deepseek-price-clock\windows
 
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -StartNow
 ```

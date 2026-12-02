@@ -84,5 +84,5 @@ The first release: the GNOME Shell extension.
 ---
 
 Older releases are also on the
-[releases page](https://github.com/E4crypt3d/deepseek-price-clock-gnome/releases).
+[releases page](https://github.com/E4crypt3d/deepseek-price-clock/releases).
 For the reasoning behind a change, the commit history is the place to look.

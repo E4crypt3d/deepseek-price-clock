@@ -88,8 +88,8 @@ gnome-extensions install --force deepseek-price-clock@e4crypt3d.github.io.shell-
 Or from source:
 
 ```bash
-git clone https://github.com/E4crypt3d/deepseek-price-clock-gnome.git
-cd deepseek-price-clock-gnome
+git clone https://github.com/E4crypt3d/deepseek-price-clock.git
+cd deepseek-price-clock
 ./install.sh
 ```
 

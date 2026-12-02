@@ -4,7 +4,7 @@ version = "1.1.0"
 edition = "2021"
 description = "Tray clock for DeepSeek API peak and off-peak pricing"
 license = "MIT"
-repository = "https://github.com/E4crypt3d/deepseek-price-clock-gnome"
+repository = "https://github.com/E4crypt3d/deepseek-price-clock"
 
 [[bin]]
 name = "deepseek-price-clock"
