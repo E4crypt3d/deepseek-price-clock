@@ -90,8 +90,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
   palette to match the taskbar; its tooltip carries the countdown.
 - **Local / UTC** in the card header switches every time in the card, including
   the timeline. The choice is remembered.
-- **12-hour clock** near the bottom switches between `15:00` and `3:00 PM`,
-  including the timeline's tick labels. The choice is remembered.
+- **24h / 12h** pills in the card header switch between `15:00` and
+  `3:00 PM`, including the timeline's tick labels. The choice is remembered.
 - The big number is the time left in the current window. Under it is the day's
   timeline, with a line at the current minute.
 - **Price windows** lists the current window and the next three, with the current
@@ -101,8 +101,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 - **Notify me when prices switch** and **Start with Windows** are switches. The
   notification choice is remembered; the autostart state is whatever the Run key
   says.
-- **Open pricing page** opens DeepSeek's pricing docs, and **Quit** stops the
-  clock.
+- **Open pricing page** opens DeepSeek's pricing docs, the small octocat
+  button at the end of that row opens the project's repository, and **Quit**
+  stops the clock.
 
 The card follows the Windows app theme, light or dark, and switches live if you
 change it. It is per-monitor DPI aware, so it stays crisp at 125 %, 150 % or any
@@ -175,8 +176,8 @@ That writes `card.bmp` (dark) and `card-light.bmp` (light).
 | `rust/src/paint.rs` | The card: layout, rounded shapes, shadow, text, hit areas, themes |
 | `rust/src/pricing.rs` | Pricing rules, timeline segments and window list, shared and tested |
 | `rust/build.rs` | Compiles `app.rc`: the exe icon and the version block Explorer shows |
-| `rust/assets/` | Generated: `app.ico` plus one alpha mask per tray size |
-| `tools/make-icons.py` | Rasterises `assets/whale_logo.svg` into `rust/assets/` (standard library only) |
+| `rust/assets/` | Generated: `app.ico`, one alpha mask per tray size, and the GitHub masks |
+| `tools/make-icons.py` | Rasterises the SVGs in `assets/` into `rust/assets/` (standard library only) |
 
 ## Icon and metadata
 
@@ -184,16 +185,19 @@ The notification area shows the project's whale, not a plain dot: green while
 off-peak, red while peak, and in a deeper green/red when the taskbar is light so
 it still has contrast.
 
-The mark comes from [`assets/whale_logo.svg`](../assets/whale_logo.svg).
-`tools/make-icons.py` rasterises those Bezier curves straight into each icon
-size rather than shrinking a screenshot, and does two things that decide whether
-the mark survives at 16 px: it fits the drawing's ink box to the cell, because
-the artwork is wider than it is tall and scaling the viewBox leaves it floating;
-and it dilates the outline slightly, because at icon sizes the strokes otherwise
-land around two pixels and read as wispy. It writes bare 8-bit alpha masks, one
-per tray size, which the app tints at startup. That is 6 KB for the whole set rather
-than ~170 KB of pre-coloured `.ico` files, and one icon is built for the DPI
-actually in use instead of four kept around in case.
+The mark is DeepSeek's own whale, from
+[`assets/deepseek_logo.svg`](../assets/deepseek_logo.svg).
+`tools/make-icons.py` rasterises its Bezier curves straight into each icon size
+rather than shrinking a screenshot, and does two things that decide whether the
+mark survives at 16 px: it fits the drawing's ink box to the cell, because the
+artwork is wider than it is tall and scaling the viewBox leaves it floating; and
+it dilates the outline slightly, so the belly cut-out does not close up into a
+solid blob. It writes bare 8-bit alpha masks, one for every tray size Windows
+asks for from 100 % to 400 % scaling (16–64 px), which the app tints at startup.
+That is 11 KB for the whole ladder rather than ~170 KB of pre-coloured `.ico`
+files, and one icon is built for the DPI actually in use instead of four kept
+around in case. The GitHub link in the card uses the same mechanism: the
+octocat's masks are tinted with the card's text colour.
 
 The exe carries a normal Windows version block, so right-click → **Properties** →
 **Details** shows the author, description, version and the upstream credit. It is

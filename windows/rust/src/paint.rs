@@ -35,8 +35,11 @@ pub enum Action {
     ZoneUtc,
     ToggleNotify,
     ToggleAutostart,
-    ToggleClockFormat,
+    /// The 24h / 12h pills in the header, like the GNOME menu's.
+    Clock24,
+    Clock12,
     OpenPricing,
+    OpenGithub,
     Quit,
 }
 
@@ -380,6 +383,31 @@ fn palette(dark: bool) -> Palette {
     }
 }
 
+// The GitHub mark (assets/github_logo.svg), rasterised once into coverage
+// masks by windows/tools/make-icons.py and embedded: one frame per icon size
+// the card can ask for at a whole-number DPI scale. Picked, never scaled, so
+// drawing it is a 1:1 blit. 4.5 KB total — less than the whale tray masks this
+// build used to carry.
+const GITHUB_MASKS: &[(i32, &[u8])] = &[
+    (16, include_bytes!("../assets/github-16.mask")),
+    (20, include_bytes!("../assets/github-20.mask")),
+    (24, include_bytes!("../assets/github-24.mask")),
+    (32, include_bytes!("../assets/github-32.mask")),
+    (48, include_bytes!("../assets/github-48.mask")),
+];
+
+/// The frame closest to `want`. A tie prefers the smaller frame, which keeps
+/// the mark from touching the row's edges when the DPI lands between sizes.
+fn github_mask(want: i32) -> (i32, &'static [u8]) {
+    let mut best = GITHUB_MASKS[0];
+    for frame in GITHUB_MASKS {
+        if (frame.0 - want).abs() < (best.0 - want).abs() {
+            best = *frame;
+        }
+    }
+    best
+}
+
 // --------------------------------------------------------------------------
 // Canvas
 
@@ -491,6 +519,25 @@ impl Canvas {
                 *dst.add(c) = (v + 0.5) as u8;
             }
             *dst.add(3) = (oa * 255.0 + 0.5) as u8;
+        }
+    }
+
+    /// Composite an 8-bit coverage mask, tinted with `color`, 1:1 at (x, y).
+    ///
+    /// The frame is already at the card's device pixel size, so there is no
+    /// scaling and no allocation — a straight source-over pass over the
+    /// covered pixels only, skipped entirely where the mask is empty.
+    fn blit_mask(&mut self, alpha: &[u8], size: i32, x: f32, y: f32, color: Ink) {
+        let (xi, yi) = (x.floor() as i32, y.floor() as i32);
+        for row in 0..size {
+            for col in 0..size {
+                let a = alpha[(row * size + col) as usize];
+                if a == 0 {
+                    continue;
+                }
+                let coverage = a as f32 * (1.0 / 255.0);
+                self.blend(xi + col, yi + row, color.alpha(color.alpha * coverage));
+            }
         }
     }
 
@@ -821,6 +868,8 @@ struct Plan {
     title: RECT,
     local: RECT,
     utc: RECT,
+    clock24: RECT,
+    clock12: RECT,
     zone: RECT,
     dot: (f32, f32),
     badge: RECT,
@@ -839,6 +888,8 @@ struct Plan {
     link_row: RECT,
     quit_row: RECT,
     link: RECT,
+    /// Small octocat button at the right end of the pricing row.
+    github: RECT,
     quit: RECT,
     hits: Vec<(Action, RECT)>,
     radius: f32,
@@ -869,8 +920,19 @@ fn plan(model: &Model, scale: f32, dc: HDC, fonts: &Fonts) -> Plan {
     hits.push((Action::ZoneUtc, utc));
     y += header_h + s(4.0);
 
-    let zone = rect(pad, y, content_w, s(16.0));
-    y += s(16.0) + s(9.0);
+    // Second header row: the zone caption on the left and the 24h/12h pills
+    // on the right, the same pair the GNOME menu shows. A settings row for a
+    // two-option choice was more card than the choice deserved.
+    let h24_text = unsafe { text_width(dc, fonts.pill, "24h") } as f32;
+    let h12_text = unsafe { text_width(dc, fonts.pill, "12h") } as f32;
+    let h24_w = h24_text + pill_pad * 2.0;
+    let h12_w = h12_text + pill_pad * 2.0;
+    let clock12 = rect(right - h12_w, y, h12_w, pill_h);
+    let clock24 = rect(right - h12_w - s(2.0) - h24_w, y, h24_w, pill_h);
+    hits.push((Action::Clock12, clock12));
+    hits.push((Action::Clock24, clock24));
+    let zone = rect(pad, y, clock24.left as f32 - s(8.0) - pad, pill_h);
+    y += pill_h + s(9.0);
 
     // Hero: status dot, badge, the countdown and when the next flip is.
     let dot_y = y + s(9.0);
@@ -939,11 +1001,7 @@ fn plan(model: &Model, scale: f32, dc: HDC, fonts: &Fonts) -> Plan {
     let switch_w = s(40.0);
     let switch_h = s(22.0);
     let mut switch_rows = Vec::new();
-    for action in [
-        Action::ToggleNotify,
-        Action::ToggleAutostart,
-        Action::ToggleClockFormat,
-    ] {
+    for action in [Action::ToggleNotify, Action::ToggleAutostart] {
         let row = rect(s(8.0), y, card_w - s(16.0), row_h);
         let track = rect(
             right - switch_w,
@@ -959,11 +1017,31 @@ fn plan(model: &Model, scale: f32, dc: HDC, fonts: &Fonts) -> Plan {
     let footer_h = s(34.0);
     let link_row = rect(s(8.0), y, card_w - s(16.0), footer_h);
     let link = rect(pad, y, content_w, footer_h);
+    // The GitHub mark is a small icon button at the right end of the pricing
+    // row, not a footer line of its own: a whole row for one link was too much
+    // card. The pricing row's hit area stops short of the button.
+    let github_btn = s(28.0);
+    let github = rect(
+        link_row.right as f32 - s(4.0) - github_btn,
+        y + (footer_h - github_btn) / 2.0,
+        github_btn,
+        github_btn,
+    );
     y += footer_h;
+    hits.push((
+        Action::OpenPricing,
+        rect(
+            link_row.left as f32,
+            link_row.top as f32,
+            github.left as f32 - s(8.0) - link_row.left as f32,
+            footer_h,
+        ),
+    ));
+    hits.push((Action::OpenGithub, github));
+
     let quit_row = rect(s(8.0), y, card_w - s(16.0), footer_h);
     let quit = rect(pad, y, content_w, footer_h);
     y += footer_h;
-    hits.push((Action::OpenPricing, link_row));
     hits.push((Action::Quit, quit_row));
 
     let card_h = y + s(10.0);
@@ -974,6 +1052,8 @@ fn plan(model: &Model, scale: f32, dc: HDC, fonts: &Fonts) -> Plan {
         title,
         local,
         utc,
+        clock24,
+        clock12,
         zone,
         dot: (pad + s(7.5), dot_y),
         badge,
@@ -992,6 +1072,7 @@ fn plan(model: &Model, scale: f32, dc: HDC, fonts: &Fonts) -> Plan {
         link_row,
         quit_row,
         link,
+        github,
         quit,
         hits,
         radius: s(14.0),
@@ -1113,6 +1194,8 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
         };
         let local_fg = draw_pill(&mut canvas, plan.local, model.zone == Zone::Local);
         let utc_fg = draw_pill(&mut canvas, plan.utc, model.zone == Zone::Utc);
+        let h24_fg = draw_pill(&mut canvas, plan.clock24, !model.twelve_hour);
+        let h12_fg = draw_pill(&mut canvas, plan.clock12, model.twelve_hour);
 
         // Hero.
         let accent = if model.peak { colors.peak } else { colors.off };
@@ -1152,18 +1235,28 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
             let area = match hover {
                 Action::ZoneLocal => Some(plan.local),
                 Action::ZoneUtc => Some(plan.utc),
-                Action::ToggleNotify | Action::ToggleAutostart | Action::ToggleClockFormat => plan
+                Action::Clock24 => Some(plan.clock24),
+                Action::Clock12 => Some(plan.clock12),
+                Action::ToggleNotify | Action::ToggleAutostart => plan
                     .switch_rows
                     .iter()
                     .find(|(action, _, _)| *action == hover)
                     .map(|(_, row, _)| *row),
                 Action::OpenPricing => Some(plan.link_row),
+                Action::OpenGithub => Some(plan.github),
                 Action::Quit => Some(plan.quit_row),
             };
             if let Some(area) = area {
                 // Pills get a wash on their own shape; menu rows get a slightly
                 // inset one so neighbouring rows do not touch.
-                let pill = matches!(hover, Action::ZoneLocal | Action::ZoneUtc);
+                let pill = matches!(
+                    hover,
+                    Action::ZoneLocal
+                        | Action::ZoneUtc
+                        | Action::Clock24
+                        | Action::Clock12
+                        | Action::OpenGithub
+                );
                 let inset = if pill { 0.0 } else { 2.0 * scale };
                 let radius = if pill { 6.0 * scale } else { 8.0 * scale };
                 canvas.fill_round_rect(
@@ -1183,7 +1276,6 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
         for (action, _, track) in &plan.switch_rows {
             let on = match action {
                 Action::ToggleNotify => model.notify,
-                Action::ToggleClockFormat => model.twelve_hour,
                 _ => model.autostart,
             };
             let track = RectF {
@@ -1242,6 +1334,8 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
             DT_CENTER,
         );
         draw_text(hdc, fonts.pill, utc_fg, "UTC", at(plan.utc), DT_CENTER);
+        draw_text(hdc, fonts.pill, h24_fg, "24h", at(plan.clock24), DT_CENTER);
+        draw_text(hdc, fonts.pill, h12_fg, "12h", at(plan.clock12), DT_CENTER);
         draw_text(
             hdc,
             fonts.caption,
@@ -1386,7 +1480,6 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
         for (action, row, _) in &plan.switch_rows {
             let label = match action {
                 Action::ToggleNotify => "Notify me when prices switch",
-                Action::ToggleClockFormat => "12-hour clock",
                 _ => "Start with Windows",
             };
             let area = rect(
@@ -1405,6 +1498,16 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
             at(plan.link),
             DT_LEFT,
         );
+        // GitHub: the octocat is a small icon button at the right end of the
+        // pricing row. The mask is pre-rasterised at build time and blitted
+        // 1:1, so it costs a few hundred blends per frame, no vector work.
+        let icon_px = (16.0 * scale).round() as i32;
+        let (mask_size, alpha) = github_mask(icon_px);
+        let icon_left = plan.github.left as f32
+            + ((plan.github.right - plan.github.left) as f32 - mask_size as f32) / 2.0;
+        let icon_top = plan.github.top as f32
+            + ((plan.github.bottom - plan.github.top) as f32 - mask_size as f32) / 2.0;
+        canvas.blit_mask(alpha, mask_size, icon_left, icon_top, colors.strong);
         draw_text(
             hdc,
             fonts.body,

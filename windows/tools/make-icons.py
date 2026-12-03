@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Rasterise assets/whale_logo.svg into the assets the Windows clock embeds.
+"""Rasterise the Windows clock's embedded artwork.
 
-The tray is 16 px at 100 % scaling, so the icon has to be drawn at that size
-rather than shrunk from a screenshot: the whale is a thick outline around a
-hollow body, and a downscaled bitmap turns that hole into a ring. Rendering the
-Bezier paths straight into the target pixel grid keeps the silhouette crisp.
+Three outputs, all next to the Rust crate:
 
-Two kinds of output, both next to the Rust crate:
+  windows/rust/assets/app.ico          the exe and window icon, from
+                                       assets/whale_logo.svg, in logo blue
+  windows/rust/assets/deepseek-NN.mask the DeepSeek whale as one 8-bit alpha
+                                       mask per tray size, from
+                                       assets/deepseek_logo.svg
+  windows/rust/assets/github-NN.mask   the GitHub mark as one 8-bit alpha mask
+                                       per card icon size, from
+                                       assets/github_logo.svg
 
-  windows/rust/assets/app.ico       the exe and window icon, in logo blue
-  windows/rust/assets/whale-NN.mask one 8-bit alpha mask per tray size
-
-The tray masks are stored as bare coverage, not colour: 6.9 KB for the whole
-set instead of ~172 KB of four pre-coloured multi-size .ico files, and the app
-tints them green or red at startup. That also means the tray can follow the
-light/dark taskbar without shipping two more copies of the artwork.
+Both mask sets are bare coverage, not colour: the tray tints the whale green or
+red (and light or dark), the card tints the octocat with its text colour, so
+each state follows the theme from a single copy of the artwork. The tray has to
+be rasterised per size because it is drawn at 16 px at 100 % scaling and at
+64 px at 400 %: a downscaled bitmap would turn the whale's white belly into a
+ring, so the Bezier paths are rendered straight into each target pixel grid.
 
 Pure standard library. Run it whenever the artwork changes:
 
@@ -32,6 +35,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SVG = ROOT / "assets" / "whale_logo.svg"
+DEEPSEEK_SVG = ROOT / "assets" / "deepseek_logo.svg"
+GITHUB_SVG = ROOT / "assets" / "github_logo.svg"
 ASSETS = ROOT / "windows" / "rust" / "assets"
 
 LOGO_BLUE = (0x1E, 0x46, 0xF5)
@@ -48,18 +53,15 @@ PLATE_INSET = 0.0        # full bleed
 PLATE_RADIUS = 220.0     # corner radius, in the fitted 1000-unit space
 WHALE_SCALE = 0.78       # how much of the tile the mark covers
 
-# Every size Windows asks a tray icon for: 16 at 100 % scaling, 20 at 125 %,
-# 24 at 150 %, 32 at 200 %, 48 at 300 %.
-TRAY_SIZES = (16, 20, 24, 32, 40, 48)
+# Every tray size Windows asks for: 16 at 100 % scaling, 20 at 125 %, 24 at
+# 150 %, 28 at 175 %, 32 at 200 %, 40 at 250 %, 48 at 300 %, 64 at 400 %. The
+# app picks the largest frame that fits, so an in-between size is a small
+# downscale rather than a blurry upscale.
+TRAY_SIZES = (16, 20, 24, 28, 32, 40, 48, 64)
 
-# The hollow body is the whale: it is roughly nine pixels across even at 16 px,
-# so it survives the smallest frame and reads better than a solid blob. Kept as
-# a knob because it is the one thing worth re-testing if the artwork changes.
-SOLID_BELOW = 0
-
-# A little breathing room inside the box, as a percentage of the viewBox, so
-# the whale does not touch the edge of a 16 px cell.
-PADDING_PERCENT = 6.0
+# Every icon size the card can ask for at a whole-number DPI scale: 16 at
+# 100 %, 20 at 125 %, 24 at 150 %, 32 at 200 %, 48 at 300 %.
+GITHUB_SIZES = (16, 20, 24, 32, 48)
 
 
 # --------------------------------------------------------------------------
@@ -97,74 +99,220 @@ def fit_to_box(subpaths, padding_pct: float = FIT_PADDING):
 # --------------------------------------------------------------------------
 # SVG path -> polygons
 
-TOKEN = re.compile(r"([MCLZmclz])|(-?\d*\.?\d+(?:[eE][-+]?\d+)?)")
+NUMBER = re.compile(r"[+-]?(?:\d*\.\d+|\d+\.?)(?:[eE][+-]?\d+)?")
+SEPARATORS = " \t\r\n,"
 
 
 def parse_path(d: str):
     """Flatten the path into closed polygons of line segments.
 
-    Handles `M`, `C`, `L` and `Z`, in both absolute (upper case) and relative
-    (lower case) form — the full-size artwork uses absolute curves and the
-    small-size one uses relative, and both are valid SVG.
+    Handles `M`, `C`, `L`, `Z` and `A` in both absolute (upper case) and
+    relative (lower case) form, plus the implicit repetition of every command
+    and the moveto-then-lineto rule. Arcs matter because icon artwork from the
+    web is not all curves — the GitHub mark is mostly cubics but carries two
+    elliptical arcs, and their large-arc/sweep flags are single characters that
+    may sit glued to the next coordinate ("0 0112" is two flags and a point).
+    A plain token stream cannot see that boundary, so this walks the string
+    with a command-aware reader and rewrites arcs as cubics on the way past.
     """
-    tokens = TOKEN.findall(d)
     subpaths: list[list[tuple[float, float]]] = []
     current: list[tuple[float, float]] = []
     pos = (0.0, 0.0)
     start = (0.0, 0.0)
-    numbers: list[float] = []
     command = None
+    i, n = 0, len(d)
 
-    def take(n: int) -> list[float]:
-        out = numbers[:n]
-        del numbers[:n]
-        return out
-
-    i = 0
-    while i < len(tokens):
-        cmd, num = tokens[i]
-        if cmd:
-            command = cmd
+    def skip_separators():
+        nonlocal i
+        while i < n and d[i] in SEPARATORS:
             i += 1
-            if cmd in "Zz":
-                if current:
-                    current.append(start)
-                    subpaths.append(current)
-                    current = []
-                pos = start
-            continue
-        numbers.append(float(num))
-        i += 1
 
-        if command in "Mm" and len(numbers) >= 2:
-            x, y = take(2)
-            if command == "m":
-                x, y = pos[0] + x, pos[1] + y
+    def number():
+        nonlocal i
+        skip_separators()
+        match = NUMBER.match(d, i)
+        if not match:
+            raise ValueError(f"expected a number at {d[i:i + 12]!r}")
+        i = match.end()
+        return float(match.group(0))
+
+    def flag():
+        nonlocal i
+        skip_separators()
+        if i < n and d[i] in "01":
+            value = d[i] == "1"
+            i += 1
+            return value
+        raise ValueError("expected a 0/1 arc flag")
+
+    def pair(relative):
+        x, y = number(), number()
+        if relative:
+            x, y = pos[0] + x, pos[1] + y
+        return x, y
+
+    while True:
+        skip_separators()
+        if i >= n:
+            break
+        ch = d[i]
+        if ch.isalpha():
+            i += 1
+            command = ch
+        elif command is None:
+            raise ValueError(f"path starts with coordinates at {ch!r}")
+        ch = command
+
+        if ch in "Zz":
             if current:
+                current.append(start)
                 subpaths.append(current)
-            pos = start = (x, y)
-            current = [pos]
-            # A second coordinate pair after a moveto is an implicit lineto.
-            command = "L" if command == "M" else "l"
-        elif command in "Ll" and len(numbers) >= 2:
-            x, y = take(2)
-            if command == "l":
-                x, y = pos[0] + x, pos[1] + y
+                current = []
+            pos = start
+            command = None  # Z never repeats implicitly
+
+        elif ch in "Mm":
+            relative = ch == "m"
+            first = True
+            while True:
+                saved = i
+                try:
+                    x, y = pair(relative)
+                except ValueError:
+                    i = saved
+                    break
+                if first:
+                    if current:
+                        subpaths.append(current)
+                    current = []
+                    start = pos = (x, y)
+                    current = [pos]
+                    first = False
+                else:
+                    # Further pairs after a moveto are implicit linetos.
+                    pos = (x, y)
+                    current.append(pos)
+
+        elif ch in "Ll":
+            x, y = pair(ch == "l")
             pos = (x, y)
             current.append(pos)
-        elif command in "Cc" and len(numbers) >= 6:
-            x1, y1, x2, y2, x, y = take(6)
-            if command == "c":
+
+        elif ch in "Cc":
+            relative = ch == "c"
+            x1, y1, x2, y2, x, y = (number() for _ in range(6))
+            if relative:
                 x1, y1 = pos[0] + x1, pos[1] + y1
                 x2, y2 = pos[0] + x2, pos[1] + y2
                 x, y = pos[0] + x, pos[1] + y
             current.extend(flatten_cubic(pos, (x1, y1), (x2, y2), (x, y)))
             pos = (x, y)
 
+        elif ch in "Aa":
+            relative = ch == "a"
+            rx, ry, rotation = number(), number(), number()
+            large, sweep = flag(), flag()
+            x, y = number(), number()
+            if relative:
+                x, y = pos[0] + x, pos[1] + y
+            for c1, c2, to in arc_cubics(pos, rx, ry, rotation, large, sweep, (x, y)):
+                current.extend(flatten_cubic(pos, c1, c2, to))
+                pos = to
+
+        else:
+            raise ValueError(f"unsupported path command {ch!r}")
+
     if current:
         current.append(start)
         subpaths.append(current)
     return subpaths
+
+
+def arc_cubics(p0, rx, ry, rotation, large, sweep, p1):
+    """Split one elliptical arc (endpoint parameterisation) into cubics.
+
+    The standard conversion: recover the ellipse centre from the chord, scale
+    the radii up if the arc does not otherwise fit, cut the sweep at
+    90-degree boundaries, and place each pair of control points on the
+    endpoints' tangents. At most four segments per arc, so a whole icon's
+    worth of arcs stays a rounding error next to the supersampled fill.
+    """
+    x0, y0 = p0
+    x1, y1 = p1
+    if (x0, y0) == (x1, y1):
+        return []
+    rx, ry = abs(rx), abs(ry)
+    if rx == 0.0 or ry == 0.0:
+        # Degenerate arc: a straight line beats a divide-by-zero.
+        return [((x0, y0), ((x0 + x1) / 2.0, (y0 + y1) / 2.0), (x1, y1))]
+
+    phi = math.radians(rotation)
+    cos_p, sin_p = math.cos(phi), math.sin(phi)
+    dx, dy = (x0 - x1) / 2.0, (y0 - y1) / 2.0
+    x1p = cos_p * dx + sin_p * dy
+    y1p = -sin_p * dx + cos_p * dy
+
+    # Radii too small to reach: scale them up to the unique ellipse that fits.
+    lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0:
+        scale = math.sqrt(lam)
+        rx, ry = scale * rx, scale * ry
+
+    numerator = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p
+    denominator = rx * rx * y1p * y1p + ry * ry * x1p * x1p
+    factor = math.sqrt(max(0.0, numerator / denominator))
+    if large == sweep:
+        factor = -factor
+    cxp = factor * rx * y1p / ry
+    cyp = -factor * ry * x1p / rx
+    cx = cos_p * cxp - sin_p * cyp + (x0 + x1) / 2.0
+    cy = sin_p * cxp + cos_p * cyp + (y0 + y1) / 2.0
+
+    def angle(ux, uy, vx, vy):
+        # atan2 keeps the quadrant; acos alone cannot tell 90 from -90.
+        return math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+
+    theta = angle(1.0, 0.0, (x1p - cxp) / rx, (y1p - cyp) / ry)
+    sweep_angle = angle(
+        (x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry
+    )
+    if not sweep and sweep_angle > 0.0:
+        sweep_angle -= 2.0 * math.pi
+    elif sweep and sweep_angle < 0.0:
+        sweep_angle += 2.0 * math.pi
+
+    segments = max(1, math.ceil(abs(sweep_angle) / (math.pi / 2.0)))
+    delta = sweep_angle / segments
+    k = 4.0 / 3.0 * math.tan(delta / 4.0)
+
+    def point_at(t):
+        cos_t, sin_t = math.cos(t), math.sin(t)
+        return (
+            cx + rx * cos_t * cos_p - ry * sin_t * sin_p,
+            cy + rx * cos_t * sin_p + ry * sin_t * cos_p,
+        )
+
+    def tangent_at(t):
+        cos_t, sin_t = math.cos(t), math.sin(t)
+        return (
+            -rx * sin_t * cos_p - ry * cos_t * sin_p,
+            -rx * sin_t * sin_p + ry * cos_t * cos_p,
+        )
+
+    out = []
+    for step in range(segments):
+        t0 = theta + step * delta
+        t1 = theta + (step + 1) * delta
+        p_from = point_at(t0)
+        p_to = point_at(t1)
+        d0 = tangent_at(t0)
+        d1 = tangent_at(t1)
+        out.append((
+            (p_from[0] + k * d0[0], p_from[1] + k * d0[1]),
+            (p_to[0] - k * d1[0], p_to[1] - k * d1[1]),
+            p_to,
+        ))
+    return out
 
 
 def flatten_cubic(p0, p1, p2, p3, tolerance: float = 0.35):
@@ -449,49 +597,67 @@ def build_app_icon(fitted) -> None:
 def build_tray_masks(fitted) -> None:
     """One bare alpha mask per tray size; the app supplies the colour.
 
-    8 bits per pixel is more than enough for a 16 px glyph and keeps the whole
-    set under 7 KB, versus ~43 KB per pre-coloured .ico.
+    8 bits per pixel keeps the whole ladder near 11 KB. The whale is dilated a
+    little at each size so its outline keeps the same optical weight in a
+    16 px notification area as it has in the 400 % taskbar.
     """
     total = 0
     for size in TRAY_SIZES:
         pixels = rasterise(fitted, size, (1000.0, 1000.0), (255, 255, 255), 16)
         pixels = bolden(pixels, size, bolden_for(size))
         alpha = bytes(p[3] for p in pixels)
-        out = ASSETS / f"whale-{size}.mask"
+        out = ASSETS / f"deepseek-{size}.mask"
         out.write_bytes(alpha)
         total += len(alpha)
         print(f"{out.relative_to(ROOT)}  {size}x{size}, {len(alpha):,} bytes")
     print(f"tray masks total: {total:,} bytes")
 
 
-def main() -> int:
-    if not SVG.exists():
-        raise SystemExit(f"missing {SVG}")
-    ASSETS.mkdir(parents=True, exist_ok=True)
+def build_github_masks(fitted) -> None:
+    """One bare alpha mask per card icon size; the card supplies the colour.
 
-    source = SVG.read_text(encoding="utf-8")
+    8 bits per pixel is more than enough for a 16 px glyph and keeps the whole
+    set under 5 KB, versus ~43 KB per pre-coloured .ico. No dilation here: the
+    octocat is already solid, and thickening it would close the gaps between
+    its tentacles and its body at the small sizes.
+    """
+    total = 0
+    for size in GITHUB_SIZES:
+        pixels = rasterise(fitted, size, (1000.0, 1000.0), (255, 255, 255), 16)
+        alpha = bytes(p[3] for p in pixels)
+        out = ASSETS / f"github-{size}.mask"
+        out.write_bytes(alpha)
+        total += len(alpha)
+        print(f"{out.relative_to(ROOT)}  {size}x{size}, {len(alpha):,} bytes")
+    print(f"github masks total: {total:,} bytes")
+
+
+def load_svg(path: Path):
+    """Flatten an SVG's single path into fitted subpaths."""
+    source = path.read_text(encoding="utf-8")
     match = re.search(r'\sd="([^"]+)"', source, re.S)
     if not match:
-        raise SystemExit("no path data in the SVG")
-    view_box = re.search(r'viewBox="([^"]+)"', source)
-    vb = (1000.0, 1000.0)
-    if view_box:
-        parts = [float(v) for v in view_box.group(1).replace(",", " ").split()]
-        if len(parts) == 4:
-            vb = (parts[2], parts[3])
-
+        raise SystemExit(f"no path data in {path.name}")
     subpaths = parse_path(match.group(1))
     points = sum(len(p) for p in subpaths)
     x0, y0, x1, y1 = ink_bounds(subpaths)
+    fitted = fit_to_box(subpaths)
+    print(f"{path.name}  {len(subpaths)} subpaths, {points} points, "
+          f"ink {x1 - x0:.0f}x{y1 - y0:.0f}, {FIT_PADDING:g}% padding")
+    return fitted
+
+
+def main() -> int:
+    for path in (SVG, DEEPSEEK_SVG, GITHUB_SVG):
+        if not path.exists():
+            raise SystemExit(f"missing {path}")
+    ASSETS.mkdir(parents=True, exist_ok=True)
 
     # Fit the ink, not the viewBox: the artwork is wider than it is tall, so
     # scaling the viewBox leaves the mark floating in dead space.
-    fitted = fit_to_box(subpaths)
-    print(f"whale_logo.svg  {len(subpaths)} subpaths, {points} points, "
-          f"ink {x1 - x0:.0f}x{y1 - y0:.0f}, {FIT_PADDING:g}% padding")
-
-    build_app_icon(fitted)
-    build_tray_masks(fitted)
+    build_app_icon(load_svg(SVG))
+    build_tray_masks(load_svg(DEEPSEEK_SVG))
+    build_github_masks(load_svg(GITHUB_SVG))
     return 0
 
 

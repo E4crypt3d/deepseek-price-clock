@@ -1,9 +1,28 @@
 /* DeepSeek Price Clock: top-bar styles. Colors follow the extension's
  * green = off-peak, red = peak convention. */
 
+.dsc-panel-box {
+    spacing: 5px;
+}
+
 .dsc-panel-label {
     font-feature-settings: "tnum";
-    padding: 0 4px;
+    padding: 0 4px 0 0;
+}
+
+/* The whale sizes itself the way the shell sizes its own status icons — but
+ * the mark is wider than it is tall (23.16:17.04), so the icon box is grown by
+ * the same ratio to keep its height at 1.091em, matching the icons of every
+ * other indicator. St rasterises the SVG at whatever size this resolves to, so
+ * it stays crisp through font scaling and HiDPI factors. */
+.dsc-panel-icon {
+    icon-size: 1.48em;
+}
+
+/* The GitHub mark in the menu, next to its link; same scaling rule. */
+.dsc-github-icon {
+    icon-size: 1.091em;
+    padding: 0 8px 0 0;
 }
 
 .dsc-panel-off {

@@ -94,6 +94,7 @@ mod win {
     const SETTINGS_KEY: &str = "Software\\DeepSeekPriceClock";
     const THEME_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
     const PRICING_URL: &str = "https://api-docs.deepseek.com/quick_start/pricing";
+    const GITHUB_URL: &str = "https://github.com/E4crypt3d";
     const TASKBAR_CREATED_MESSAGE: &str = "TaskbarCreated";
 
     const TRAY_ICON_ID: u32 = 1;
@@ -154,8 +155,8 @@ mod win {
     struct App {
         hwnd: HWND,
         nid: NOTIFYICONDATAW,
-        /// The project's whale mark, tinted green off-peak and red peak, and
-        /// rebuilt only when the state, theme or DPI actually changes.
+        /// The DeepSeek whale, tinted green off-peak and red peak, and rebuilt
+        /// only when the state, theme or DPI actually changes.
         icon: TrayIcon,
         last_kind: Option<Kind>,
         notify: bool,
@@ -414,14 +415,18 @@ mod win {
                     }
                     self.show_popup(true);
                 }
-                Action::ToggleClockFormat => {
-                    self.twelve_hour = !self.twelve_hour;
+                Action::Clock24 | Action::Clock12 => {
+                    self.twelve_hour = action == Action::Clock12;
                     write_dword("Clock12", self.twelve_hour as u32);
                     self.show_popup(true);
                 }
                 Action::OpenPricing => {
                     self.hide_popup();
                     open_pricing_page();
+                }
+                Action::OpenGithub => {
+                    self.hide_popup();
+                    open_github_page();
                 }
                 Action::Quit => self.exit(),
             }
@@ -783,8 +788,8 @@ mod win {
                     let dark = system_is_dark();
                     if dark != app.dark {
                         app.dark = dark;
-                        // The tray whale is drawn in a light or dark palette,
-                        // so it has to be swapped along with the card.
+                        // The tray mark is drawn in a light or dark palette, so
+                        // it has to be swapped along with the card.
                         app.refresh_tray();
                         if app.shown {
                             app.show_popup(true);
@@ -1282,9 +1287,17 @@ mod win {
     }
 
     fn open_pricing_page() {
+        open_url(PRICING_URL);
+    }
+
+    fn open_github_page() {
+        open_url(GITHUB_URL);
+    }
+
+    fn open_url(url: &str) {
         unsafe {
             let verb = wide("open");
-            let url = wide(PRICING_URL);
+            let url = wide(url);
             ShellExecuteW(
                 null_mut(),
                 verb.as_ptr(),
@@ -1310,20 +1323,24 @@ mod win {
     // ----------------------------------------------------------------------
     // Icons
 
-    /// The project's whale, as bare alpha masks rasterised from
-    /// `whale_logo.svg` by `windows/tools/make-icons.py`.
+    /// The DeepSeek whale, as bare alpha masks rasterised from
+    /// `assets/deepseek_logo.svg` by `windows/tools/make-icons.py`.
     ///
-    /// Masks rather than finished icons: 6 KB for every tray size instead of
-    /// ~172 KB of pre-coloured .ico files, and the colour can be chosen at
+    /// Masks rather than finished icons: ~11 KB for the whole ladder instead of
+    /// pre-coloured multi-size .ico files, and the colour can be chosen at
     /// runtime, so the mark turns green/red and follows the taskbar's light or
-    /// dark theme without another copy of the artwork per combination.
+    /// dark theme without another copy of the artwork per combination. The
+    /// ladder covers every tray size Windows asks for from 100 % to 400 %
+    /// scaling, so an in-between size is a small downscale, never an upscale.
     const TRAY_MASKS: &[(i32, &[u8])] = &[
-        (16, include_bytes!("../assets/whale-16.mask")),
-        (20, include_bytes!("../assets/whale-20.mask")),
-        (24, include_bytes!("../assets/whale-24.mask")),
-        (32, include_bytes!("../assets/whale-32.mask")),
-        (40, include_bytes!("../assets/whale-40.mask")),
-        (48, include_bytes!("../assets/whale-48.mask")),
+        (16, include_bytes!("../assets/deepseek-16.mask")),
+        (20, include_bytes!("../assets/deepseek-20.mask")),
+        (24, include_bytes!("../assets/deepseek-24.mask")),
+        (28, include_bytes!("../assets/deepseek-28.mask")),
+        (32, include_bytes!("../assets/deepseek-32.mask")),
+        (40, include_bytes!("../assets/deepseek-40.mask")),
+        (48, include_bytes!("../assets/deepseek-48.mask")),
+        (64, include_bytes!("../assets/deepseek-64.mask")),
     ];
 
     /// The exe/window icon has to be a real .ico: Explorer and Alt-Tab read it
@@ -1331,7 +1348,7 @@ mod win {
     const APP_ICON: &[u8] = include_bytes!("../assets/app.ico");
 
     /// Green off-peak, red peak, in the two palettes `stylesheet.css` uses.
-    fn whale_rgb(peak: bool, dark: bool) -> (u8, u8, u8) {
+    fn state_rgb(peak: bool, dark: bool) -> (u8, u8, u8) {
         match (peak, dark) {
             (true, true) => (0xFF, 0x7B, 0x72),
             (true, false) => (0xCF, 0x22, 0x2E),
@@ -1441,8 +1458,10 @@ mod win {
             if self.state == Some(key) && !self.current.is_null() {
                 return self.current;
             }
+            // Built once per state/theme/DPI change, not per tick: the tray
+            // icon is cached below and only replaced when one of those flips.
             let (size, alpha) = tray_mask(want);
-            let fresh = icon_from_mask(alpha, size, whale_rgb(peak, dark));
+            let fresh = icon_from_mask(alpha, size, state_rgb(peak, dark));
             if fresh.is_null() {
                 // Keep the old icon rather than blanking the tray.
                 return self.current;
