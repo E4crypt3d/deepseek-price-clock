@@ -10,6 +10,10 @@ name: Release
 # Triggered automatically when extension or Windows code lands on main, or
 # manually with a chosen bump. The tag is the source of truth for the version;
 # metadata.json no longer carries one (extensions.gnome.org manages it).
+#
+# If the version in package.json is already tagged, nothing new is published:
+# the same build runs, the tag is left alone, and the artifacts on that release
+# are replaced in place, so a re-run always ships the code that is on main.
 
 on:
   push:
@@ -111,17 +115,18 @@ jobs:
           fi
 
           if git rev-parse -q --verify "refs/tags/v${next}" >/dev/null; then
-            echo "v${next} is already released, nothing to do."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            # Already tagged: no second tag and no second version, but the
+            # build below still runs and replaces this release's assets.
+            echo "v${next} is already released; its assets will be replaced."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-          echo "skip=false" >> "$GITHUB_OUTPUT"
           echo "version=$next" >> "$GITHUB_OUTPUT"
           echo "tag=v${next}" >> "$GITHUB_OUTPUT"
 
       - name: Build the extension bundle
-        if: steps.version.outputs.skip != 'true'
         id: bundle
         run: |
           set -euo pipefail
@@ -142,7 +147,6 @@ jobs:
           echo "bundle=dist/${uuid}.shell-extension.zip" >> "$GITHUB_OUTPUT"
 
       - name: Check the bundle before publishing it
-        if: steps.version.outputs.skip != 'true'
         run: |
           set -euo pipefail
           bundle="${{ steps.bundle.outputs.bundle }}"
@@ -165,7 +169,6 @@ jobs:
           echo "Bundle looks good: $uuid"
 
       - name: Package the Windows clock
-        if: steps.version.outputs.skip != 'true'
         id: windows
         run: |
           set -euo pipefail
@@ -190,7 +193,7 @@ jobs:
           unzip -l dist/deepseek-price-clock-windows.zip
 
       - name: Create the tag
-        if: steps.version.outputs.skip != 'true'
+        if: steps.version.outputs.exists != 'true'
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -199,7 +202,6 @@ jobs:
           git push origin "${{ steps.version.outputs.tag }}"
 
       - name: Write the release notes
-        if: steps.version.outputs.skip != 'true'
         run: |
           set -euo pipefail
           asset="$(basename "${{ steps.bundle.outputs.bundle }}")"
@@ -236,10 +238,11 @@ jobs:
           cat "$RUNNER_TEMP/notes.md"
 
       - name: Publish the release
-        if: steps.version.outputs.skip != 'true'
+        if: steps.version.outputs.exists != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           test -f "${{ steps.native.outputs.exe }}"
           gh release create "${{ steps.version.outputs.tag }}" \
             "${{ steps.bundle.outputs.bundle }}" \
@@ -247,3 +250,31 @@ jobs:
             "${{ steps.native.outputs.exe }}" \
             --title "DeepSeek Price Clock ${{ steps.version.outputs.version }}" \
             --notes-file "$RUNNER_TEMP/notes.md"
+
+      # The version is already tagged and released, so there is nothing to
+      # publish — but what is on main has changed since that tag. Upload the
+      # artifacts built above over the existing ones, and refresh the notes, so
+      # the release always matches the tree it was built from.
+      - name: Replace the assets on the existing release
+        if: steps.version.outputs.exists == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.version.outputs.tag }}"
+          test -f "${{ steps.native.outputs.exe }}"
+
+          # Tagged but never released (an interrupted run): create it now.
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --title "DeepSeek Price Clock ${{ steps.version.outputs.version }}" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+          gh release upload "$tag" \
+            "${{ steps.bundle.outputs.bundle }}" \
+            "${{ steps.windows.outputs.windows }}" \
+            "${{ steps.native.outputs.exe }}" \
+            --clobber
+
+          gh release edit "$tag" --notes-file "$RUNNER_TEMP/notes.md"

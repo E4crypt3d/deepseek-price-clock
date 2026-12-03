@@ -29,19 +29,33 @@ const CN_HOLIDAYS = [
     ['2027-10-01', '2027-10-07'], // National Day
 ];
 
-function isBeijingWeekend(date) {
-    const beijing = new Date(date.getTime() + 8 * 3600000);
-    return beijing.getUTCDay() === 0 || beijing.getUTCDay() === 6;
+const DAY_MS = 86400000;
+
+// Beijing day number for an instant: whole days since the Unix epoch. The old
+// form built a Date and a 10-character ISO string for every check, which is
+// four allocations per tick to answer a question one integer can answer.
+function beijingDay(ms) {
+    return Math.floor((ms + 8 * 3600000) / DAY_MS);
 }
 
-function beijingDateKey(date) {
-    return new Date(date.getTime() + 8 * 3600000).toISOString().slice(0, 10);
+// The same holiday ranges as CN_HOLIDAYS, as day numbers, worked out once at
+// load from the readable dates above. Integer compares keep this cheap; the
+// hour of the day never matters to a whole-day rule.
+const CN_HOLIDAY_DAYS = CN_HOLIDAYS.map(([from, to]) => [
+    Math.floor(Date.parse(`${from}T00:00:00Z`) / DAY_MS),
+    Math.floor(Date.parse(`${to}T00:00:00Z`) / DAY_MS),
+]);
+
+function isBeijingWeekendMs(ms) {
+    // Day 0 of the epoch was a Thursday, so shift by 4 to make Sunday 0.
+    const weekday = (((beijingDay(ms) + 4) % 7) + 7) % 7;
+    return weekday === 0 || weekday === 6;
 }
 
-function isBeijingHoliday(date) {
-    const key = beijingDateKey(date);
-    for (const [from, to] of CN_HOLIDAYS) {
-        if (key >= from && key <= to)
+function isBeijingHolidayMs(ms) {
+    const day = beijingDay(ms);
+    for (const [from, to] of CN_HOLIDAY_DAYS) {
+        if (day >= from && day <= to)
             return true;
     }
     return false;
@@ -49,34 +63,46 @@ function isBeijingHoliday(date) {
 
 // A Saturday, Sunday or public holiday under the new rules is
 // off-peak all day.
-function offPeakAllDay(date) {
-    return date.getTime() >= WEEKEND_RULE_START &&
-        (isBeijingWeekend(date) || isBeijingHoliday(date));
+function offPeakAllDayMs(ms) {
+    return ms >= WEEKEND_RULE_START &&
+        (isBeijingWeekendMs(ms) || isBeijingHolidayMs(ms));
+}
+
+// Minutes into the UTC day. Whole minutes, as before: seconds never decided a
+// price window. The extra `+ 1440) % 1440` keeps pre-1970 instants positive,
+// which the Date getters this replaced handled for free.
+function minuteOfDayMs(ms) {
+    return ((Math.floor(ms / 60000) % 1440) + 1440) % 1440;
 }
 
 // Which half of the pricing an instant falls in.
-export function kindAtInstant(date) {
-    if (offPeakAllDay(date))
+function kindAtMs(ms) {
+    if (offPeakAllDayMs(ms))
         return 'off';
-    const minuteOfDay = date.getUTCHours() * 60 + date.getUTCMinutes();
+    const minuteOfDay = minuteOfDayMs(ms);
     return (minuteOfDay >= 60 && minuteOfDay < 240) ||
         (minuteOfDay >= 360 && minuteOfDay < 600)
         ? 'peak'
         : 'off';
 }
 
+export function kindAtInstant(date) {
+    return kindAtMs(date.getTime());
+}
+
 // A switch minute is a real price change only outside gated weekends/holidays.
-function isSwitchInstant(date) {
-    const minuteOfDay = date.getUTCHours() * 60 + date.getUTCMinutes();
+function isSwitchMs(ms) {
+    const minuteOfDay = minuteOfDayMs(ms);
     for (const m of SWITCH_MINUTES) {
         if (minuteOfDay === m)
-            return !offPeakAllDay(date);
+            return !offPeakAllDayMs(ms);
     }
     return false;
 }
 
 // The next N price changes as absolute instants.
 export function nextSwitches(now, count) {
+    const t = now.getTime();
     const dayStart = Date.UTC(
         now.getUTCFullYear(),
         now.getUTCMonth(),
@@ -86,10 +112,9 @@ export function nextSwitches(now, count) {
     let day = 0;
     let index = 0;
     while (out.length < count) {
-        const instant = dayStart + day * 86400000 + SWITCH_MINUTES[index] * 60000;
-        const candidate = new Date(instant);
-        if (instant > now.getTime() && isSwitchInstant(candidate))
-            out.push({date: candidate, kind: kindAtInstant(candidate)});
+        const instant = dayStart + day * DAY_MS + SWITCH_MINUTES[index] * 60000;
+        if (instant > t && isSwitchMs(instant))
+            out.push({date: new Date(instant), kind: kindAtMs(instant)});
         index++;
         if (index >= SWITCH_MINUTES.length) {
             index = 0;
@@ -100,23 +125,42 @@ export function nextSwitches(now, count) {
 }
 
 export function nextSwitch(now) {
-    return nextSwitches(now, 1)[0];
+    const t = now.getTime();
+    const dayStart = Date.UTC(
+        now.getUTCFullYear(),
+        now.getUTCMonth(),
+        now.getUTCDate()
+    );
+    let day = 0;
+    let index = 0;
+    for (;;) {
+        const instant = dayStart + day * DAY_MS + SWITCH_MINUTES[index] * 60000;
+        if (instant > t && isSwitchMs(instant))
+            return {date: new Date(instant), kind: kindAtMs(instant)};
+        index++;
+        if (index >= SWITCH_MINUTES.length) {
+            index = 0;
+            day++;
+        }
+    }
 }
 
 // Current window plus the instant it ends.
 export function currentWindow(now) {
+    const t = now.getTime();
     const next = nextSwitch(now);
     return {
-        kind: kindAtInstant(now),
+        kind: kindAtMs(t),
         nextKind: next.kind,
         end: next.date,
-        minuteOfDay: now.getUTCHours() * 60 + now.getUTCMinutes(),
+        minuteOfDay: minuteOfDayMs(t),
     };
 }
 
 // The instant the window you're in began. Walks back up to 21 days to cross
 // any weekend + holiday off-peak stretch.
 export function currentWindowStart(now) {
+    const t = now.getTime();
     const dayStart = Date.UTC(
         now.getUTCFullYear(),
         now.getUTCMonth(),
@@ -125,15 +169,14 @@ export function currentWindowStart(now) {
     let best = null;
     for (let day = -21; day <= 0; day++) {
         for (let i = 0; i < SWITCH_MINUTES.length; i++) {
-            const instant = dayStart + day * 86400000 + SWITCH_MINUTES[i] * 60000;
-            const candidate = new Date(instant);
-            if (instant <= now.getTime() &&
-                isSwitchInstant(candidate) &&
-                (best === null || instant > best.getTime()))
-                best = candidate;
+            const instant = dayStart + day * DAY_MS + SWITCH_MINUTES[i] * 60000;
+            if (instant <= t &&
+                isSwitchMs(instant) &&
+                (best === null || instant > best))
+                best = instant;
         }
     }
-    return best || new Date(now.getTime() - 86400000);
+    return new Date(best ?? t - DAY_MS);
 }
 
 // A list of windows as start/end pairs, opening with the active window.
@@ -159,36 +202,31 @@ export function windowList(now, count) {
 export function displaySegments(now, offsetMinutes) {
     // Midnight of the day being displayed, worked out from the requested
     // offset rather than the host time zone, so the bar is correct for any
-    // offset the caller passes.
-    const shifted = new Date(now.getTime() + offsetMinutes * 60000);
-    const dayStart = Date.UTC(
-        shifted.getUTCFullYear(),
-        shifted.getUTCMonth(),
-        shifted.getUTCDate()
-    ) - offsetMinutes * 60000;
+    // offset the caller passes. Plain integer arithmetic rather than a Date
+    // round trip: this runs on every repaint of the bar.
+    const shifted = now.getTime() + offsetMinutes * 60000;
+    const dayStart = Math.floor(shifted / DAY_MS) * DAY_MS - offsetMinutes * 60000;
     const boundaries = [0, 1440];
     for (const m of SWITCH_MINUTES)
         boundaries.push(((m + offsetMinutes) % 1440 + 1440) % 1440);
     boundaries.push(((960 + offsetMinutes) % 1440 + 1440) % 1440);
     boundaries.sort((a, b) => a - b);
 
-    const raw = [];
+    // Merge as the slices are sampled, so no intermediate list is built.
+    const merged = [];
     for (let i = 0; i < boundaries.length - 1; i++) {
         const start = boundaries[i];
         const end = boundaries[i + 1];
         if (end <= start)
             continue;
-        const sample = new Date(dayStart + (start + 0.5) * 60000);
-        raw.push({start, end, kind: kindAtInstant(sample)});
-    }
-
-    const merged = [];
-    for (const segment of raw) {
+        // Sample the middle of the slice so a boundary minute never decides
+        // the colour of the slice on its own.
+        const kind = kindAtMs(dayStart + (start + 0.5) * 60000);
         const last = merged[merged.length - 1];
-        if (last && last.kind === segment.kind)
-            last.end = segment.end;
+        if (last && last.kind === kind)
+            last.end = end;
         else
-            merged.push({...segment});
+            merged.push({start, end, kind});
     }
     return merged;
 }

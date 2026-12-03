@@ -88,11 +88,29 @@ pub fn is_weekend(secs: i64) -> bool {
     day == 0 || day == 6
 }
 
+/// The same holiday ranges as `HOLIDAYS`, as Beijing day numbers (days since
+/// 1970-01-01, inclusive). Comparing integers keeps `is_holiday` free of the
+/// `String` that `beijing_date` would otherwise allocate on every call — and
+/// `kind_at` reaches this on every weekday tick, while `current_window_start`
+/// reaches it up to 88 times per call. `holiday_days_match` below fails if the
+/// two tables ever drift apart.
+const HOLIDAY_DAYS: [(i64, i64); 9] = [
+    (days_from_civil(2026, 9, 25), days_from_civil(2026, 9, 27)), // Mid-Autumn
+    (days_from_civil(2026, 10, 1), days_from_civil(2026, 10, 7)), // National Day
+    (days_from_civil(2027, 1, 1), days_from_civil(2027, 1, 3)),   // New Year
+    (days_from_civil(2027, 2, 5), days_from_civil(2027, 2, 13)),  // Spring Festival
+    (days_from_civil(2027, 4, 3), days_from_civil(2027, 4, 5)),   // Qingming
+    (days_from_civil(2027, 5, 1), days_from_civil(2027, 5, 5)),   // Labour Day
+    (days_from_civil(2027, 6, 9), days_from_civil(2027, 6, 9)),   // Dragon Boat
+    (days_from_civil(2027, 9, 15), days_from_civil(2027, 9, 15)), // Mid-Autumn
+    (days_from_civil(2027, 10, 1), days_from_civil(2027, 10, 7)), // National Day
+];
+
 pub fn is_holiday(secs: i64) -> bool {
-    let key = beijing_date(secs);
-    HOLIDAYS
+    let day = (secs + 8 * 3600).div_euclid(86400);
+    HOLIDAY_DAYS
         .iter()
-        .any(|(from, to)| key.as_str() >= *from && key.as_str() <= *to)
+        .any(|(from, to)| day >= *from && day <= *to)
 }
 
 /// Saturdays, Sundays and public holidays are off-peak all day under the new
@@ -153,8 +171,27 @@ pub fn next_switches(now: i64, count: usize) -> Vec<Switch> {
     out
 }
 
+/// The next price change on its own. Same scan as `next_switches`, without the
+/// throwaway `Vec`: this runs on every tick of both clocks, so it allocates
+/// nothing.
 pub fn next_switch(now: i64) -> Switch {
-    next_switches(now, 1)[0]
+    let day_start = now.div_euclid(86400) * 86400;
+    let mut day = 0i64;
+    let mut index = 0usize;
+    loop {
+        let instant = day_start + day * 86400 + SWITCH_MINUTES[index] * 60;
+        if instant > now && is_switch_instant(instant) {
+            return Switch {
+                time: instant,
+                kind: kind_at(instant),
+            };
+        }
+        index += 1;
+        if index == SWITCH_MINUTES.len() {
+            index = 0;
+            day += 1;
+        }
+    }
 }
 
 /// The instant the current window began, looking back far enough to cross a
@@ -232,7 +269,11 @@ pub fn display_segments(now: i64, offset_minutes: i64) -> Vec<Segment> {
     let shifted = now + offset_minutes * 60;
     let day_start = shifted.div_euclid(86400) * 86400 - offset_minutes * 60;
 
-    let mut boundaries = vec![0i64, 1440];
+    // Two day edges, one boundary per switch minute, and the weekend rule's
+    // start: seven entries at most. Reserving them up front keeps this
+    // allocation-free after the two Vecs themselves.
+    let mut boundaries = Vec::with_capacity(SWITCH_MINUTES.len() + 3);
+    boundaries.extend([0i64, 1440]);
     for minute in SWITCH_MINUTES {
         boundaries.push((minute + offset_minutes).rem_euclid(1440));
     }
@@ -241,7 +282,7 @@ pub fn display_segments(now: i64, offset_minutes: i64) -> Vec<Segment> {
     boundaries.sort_unstable();
     boundaries.dedup();
 
-    let mut out: Vec<Segment> = Vec::new();
+    let mut out: Vec<Segment> = Vec::with_capacity(boundaries.len());
     for pair in boundaries.windows(2) {
         let (start, end) = (pair[0], pair[1]);
         if end <= start {
@@ -335,6 +376,24 @@ mod tests {
         assert_eq!(kind_at(at("2026-10-08T01:30:00Z")), Kind::Peak);
         assert_eq!(kind_at(at("2027-02-08T06:00:00Z")), Kind::Off);
         assert_eq!(kind_at(at("2027-06-09T02:00:00Z")), Kind::Off);
+    }
+
+    /// `is_holiday` compares day numbers now, so the readable ISO table and
+    /// the numeric one have to say the same thing. Adding a holiday to
+    /// `HOLIDAYS` without `HOLIDAY_DAYS` (or the reverse) fails here.
+    #[test]
+    fn holiday_days_match_the_readable_dates() {
+        fn day_of(iso: &str) -> i64 {
+            let year: i64 = iso[0..4].parse().unwrap();
+            let month: i64 = iso[5..7].parse().unwrap();
+            let day: i64 = iso[8..10].parse().unwrap();
+            days_from_civil(year, month, day)
+        }
+        assert_eq!(HOLIDAYS.len(), HOLIDAY_DAYS.len());
+        for ((from, to), (first, last)) in HOLIDAYS.iter().zip(HOLIDAY_DAYS) {
+            assert_eq!(day_of(from), first, "first day of {from}");
+            assert_eq!(day_of(to), last, "last day of {to}");
+        }
     }
 
     #[test]

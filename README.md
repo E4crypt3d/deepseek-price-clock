@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/whale_logo.svg" alt="DeepSeek Price Clock" width="104" height="104">
+  <img src="assets/deepseek_logo.svg" alt="DeepSeek Price Clock" width="132" height="97">
 </p>
 
 # DeepSeek Price Clock
@@ -57,8 +57,8 @@ typeface; on Windows the card is drawn in Segoe UI.*
 
 ## What it shows
 
-**GNOME** puts the clock in the top bar: `🐳 3:12` counting down to the next
-flip, and `12:45` once under an hour. **Windows** has no supported way to put live
+**GNOME** puts the whale and the countdown in the top bar: `3:12` counting
+down to the next flip, and `12:45` once under an hour. **Windows** has no supported way to put live
 text in the taskbar, so the tray icon's tooltip carries the countdown and
 clicking the whale opens the card.
 
@@ -72,11 +72,12 @@ clicking the whale opens the card.
 - current per-1M-token rates for V4.1 Flash and V4 Pro, plus the rates that start
   at the flip
 - a switch for notifications when the price flips
-- a link to DeepSeek's official pricing page
+- links to DeepSeek's official pricing page and to the project on GitHub, with
+  the octocat beside it
 
-On Windows the card adds a **Start with Windows** switch and **Quit**, and
-remembers the notification, Local/UTC and 12/24-hour choices between
-sessions.
+On Windows the card adds a **Start with Windows** switch, a small octocat
+button for GitHub, and **Quit**, and remembers the notification, Local/UTC and
+12/24-hour choices between sessions.
 
 ## Install
 
@@ -197,15 +198,15 @@ assert every reported flip is real, matching `price.js`. See
 Every push that touches the extension code on `main` runs
 `.github/workflows/release.yml`. It first runs each platform's tests on its own
 runner: the GNOME extension on Ubuntu and the Windows clock on Windows. Only if
-both pass does it work out the next version from the existing `v*` tags, build
-the bundle, check it contains `metadata.json` at the root and the compiled
-schema, package the native `.exe` and the PowerShell scripts as well, then create
-the tag and a GitHub release with both zip files attached. The first release is
-`v1.0.0`.
+both pass does it build the bundle from the version in `package.json`, check it
+contains `metadata.json` at the root and the compiled schema, package the native
+`.exe` and the PowerShell scripts as well, then create the tag and a GitHub
+release with both zip files attached. The version is not inferred from tags:
+bump `package.json` and push, and that is the release.
 
-Manual releases, for a minor or major bump, run the workflow from the Actions
-tab with `bump` (or an exact `version`). Add `[skip release]` to a commit
-message to land code without cutting a release.
+A manual run from the Actions tab releases whatever version `package.json`
+holds. Add `[skip release]` to a commit message to land code without cutting a
+release.
 
 ## Notifications
 
@@ -229,8 +230,10 @@ stores it under `HKCU\Software\DeepSeekPriceClock`.
 | `tests/price.test.mjs` | edge-case tests for the pricing logic (`npm test`) |
 | `docs/` | HTML/CSS source of the GNOME previews, and the rendered images above |
 | `windows/` | the Windows 11 clock: native Rust tray app with the card, PowerShell fallback, and their own tests |
-| `windows/rust/assets/` | the whale icon and tray masks, generated from `assets/whale_logo.svg` |
-| `windows/tools/make-icons.py` | rebuilds those assets from the SVG |
+| `assets/deepseek_logo.svg` | the DeepSeek whale: the GNOME panel icon and the Windows tray mark |
+| `assets/github_logo.svg` | the GitHub mark used by both apps' links |
+| `windows/rust/assets/` | generated: the exe icon, the tray masks and the GitHub masks |
+| `windows/tools/make-icons.py` | rebuilds those assets from the SVGs in `assets/` |
 | `CHANGELOG.md` | release notes, newest first |
 
 ## Uninstall

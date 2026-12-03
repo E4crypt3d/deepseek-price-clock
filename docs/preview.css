@@ -91,7 +91,11 @@ body {
     letter-spacing: 0.2px;
 }
 
-.indicator .whale { font-size: 13px; line-height: 1; }
+/* The panel icon is the DeepSeek whale, drawn as the extension draws it:
+ * currentColor, so the indicator's peak/off colour tints it. 13 px high, the
+ * same optical height as the shell's status icons; the width follows the
+ * mark's aspect ratio. */
+.indicator .whale { width: 17.7px; height: 13px; fill: currentColor; display: block; }
 .indicator.peak { color: var(--peak); }
 .indicator.off { color: var(--off); }
 
@@ -329,9 +333,20 @@ body {
 .switch.on .knob { left: 20px; }
 
 .link-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     padding: 7px 0 3px;
     font-size: 13.5px;
     color: var(--strong);
+}
+
+/* The GitHub mark beside its link, sized like the menu icon in the app. */
+.link-row .gh {
+    width: 16px;
+    height: 16px;
+    fill: currentColor;
+    flex: 0 0 auto;
 }
 
 .caption-note {

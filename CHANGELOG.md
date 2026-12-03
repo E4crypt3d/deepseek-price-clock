@@ -2,6 +2,46 @@
 
 Everything that changed in DeepSeek Price Clock, newest first.
 
+## 1.1.1 - 3 December 2026
+
+### New
+
+- **A GitHub link in both apps.** The GNOME menu gets a "GitHub ↗" item with
+  the octocat beside it, and the Windows card gets a small octocat button at
+  the end of the pricing row. Both open
+  [github.com/E4crypt3d](https://github.com/E4crypt3d).
+
+### Changed
+
+- **The 12/24-hour switch moved into the card header**, as the same two pills
+  the GNOME menu uses, so it no longer takes a settings row of its own.
+- **The icon is DeepSeek's own whale now.** The GNOME top bar shows the real
+  DeepSeek mark from DeepSeek's logo (instead of the 🐳 emoji), and the Windows
+  notification area shows the same whale rasterised fresh for every tray size
+  Windows can ask for (16–64 px, up to 400 % scaling). Both stay green while
+  off-peak and red while peak, in light and dark variants.
+
+### Better
+
+- **The whale is no longer stretched in the top bar.** GNOME draws an icon into
+  a square box and does not letterbox it, so the wide mark (23.16:17.04) was
+  squashed to fill that square. The extension now hands the shell a square
+  document with the whale centred, so it keeps its real proportions at 1.091em
+  tall like the other status icons.
+- **Nothing costs more.** The panel icon variants are built once and swapped by
+  reference, so the per-second tick still only writes the countdown text; the
+  tray masks are pre-rendered coverage (11 KB total) and the icon is rebuilt
+  only when the state, theme or DPI changes; the card's octocat is one 1:1
+  mask blit per frame.
+- **The card is two rows shorter**, so it repaints about a tenth faster.
+- **The pricing lookups are much faster and stop allocating.** Both ports were
+  formatting a date string on every holiday check and building a `Date` (or
+  `String`) per switch candidate. They now compare whole-day numbers instead:
+  the same answers, but `kind_at` is ~24x faster, the window-start walk ~19x
+  faster with the allocations gone, and the GNOME equivalents 2-9x faster. The
+  rules themselves are unchanged, verified against the previous implementation
+  across every minute from 2025 to 2029.
+
 ## 1.1.0 - 1 December 2026
 
 ### New
