@@ -108,7 +108,7 @@ Assert-Equal '0s' (Format-Countdown ([TimeSpan]::FromSeconds(-5))) 'Negative cou
 # --- Refresh scheduling -----------------------------------------------------
 
 Assert-Equal 20000 (Get-RefreshDelayMs -Now (At '2026-11-24T02:00:00Z') -NextSwitch (At '2026-11-24T04:00:00Z')) 'Far flip keeps the 20 s cap'
-Assert-Equal 550 (Get-RefreshDelayMs -Now (At '2026-11-24T03:59:59.450Z') -NextSwitch (At '2026-11-24T04:00:00Z')) 'Near flip wakes 50 ms after it'
+Assert-Equal 550 (Get-RefreshDelayMs -Now (At '2026-11-24T03:59:59.500Z') -NextSwitch (At '2026-11-24T04:00:00Z')) 'Near flip wakes 50 ms after it'
 Assert-Equal 50 (Get-RefreshDelayMs -Now (At '2026-11-24T04:00:01Z') -NextSwitch (At '2026-11-24T04:00:00Z')) 'Past flip retries after 50 ms'
 
 # --- Invariants over two years ---------------------------------------------

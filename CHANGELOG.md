@@ -2,6 +2,32 @@
 
 Everything that changed in DeepSeek Price Clock, newest first.
 
+## 1.2.0 - 15 December 2026
+
+### New
+
+- **macOS menu bar app.** A native Rust/AppKit whale in the menu bar opens the
+  same card as the GNOME and Windows clocks, with Local/UTC, 24h/12h,
+  notifications, Start at login and Quit. Ships as a universal (Apple Silicon +
+  Intel) `.app` bundle built by its own GitHub Actions workflow and attached to
+  releases.
+
+### Better
+
+- **Price flips are noticed promptly.** Windows, macOS and the PowerShell
+  fallback reschedule the tray timer to wake 50 ms after the next flip instead
+  of waiting up to 20 s; GNOME schedules its next tick at flip time and sleeps
+  at minute boundaries while the card is closed, cutting idle wakes from 86,400
+  a day to ~15,600 on weekdays and ~1,400 on weekends.
+- **Faster Windows card repaint.** The native card paints about 2.8x faster
+  (24.1 ms -> 8.5 ms in `--bench`) with pixel-identical output: shadow pixels
+  under the opaque card are skipped, opaque fills bypass alpha blending, and
+  the interior is filled as a flat write. Release builds use `opt-level = 3`.
+- **Fewer allocations and rebuilds.** macOS caches pill widths and card layout
+  until the next-rates line changes and guards re-entrant AppKit callbacks;
+  GNOME skips unchanged label writes, style-class churn and minute-stable date
+  formatting; Windows reuses its click-area allocation.
+
 ## 1.1.1 - 3 December 2026
 
 ### New
