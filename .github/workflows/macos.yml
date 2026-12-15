@@ -1,25 +1,19 @@
 name: macOS
 
-# Builds, tests and benchmarks the macOS menu bar clock on Apple's runner.
-# Separate from release.yml so the GNOME and Windows pipelines stay untouched;
-# when a GitHub release is published it also attaches the universal app bundle.
+# Builds, tests and benchmarks the macOS menu bar clock on Apple's runner for
+# pull requests and manual runs. Releases are assembled by release.yml, which
+# builds the same universal app bundle in its own macOS job and attaches it to
+# the GitHub release.
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - macos/**
-      - .github/workflows/macos.yml
   pull_request:
     paths:
       - macos/**
       - .github/workflows/macos.yml
-  release:
-    types: [published]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: macos-${{ github.ref }}
@@ -32,8 +26,6 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
 
       - name: Add Rust targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -81,8 +73,3 @@ jobs:
           path: macos/dist/DeepSeekPriceClock-macos-universal.zip
           if-no-files-found: error
 
-      - name: Attach to GitHub release
-        if: github.event_name == 'release'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" macos/dist/DeepSeekPriceClock-macos-universal.zip --clobber

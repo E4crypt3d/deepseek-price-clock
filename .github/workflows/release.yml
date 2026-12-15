@@ -1,11 +1,12 @@
 name: Release
 
-# Cuts a version tag and a GitHub release with the GNOME extension bundle and
-# the Windows 11 clock (native exe and PowerShell scripts).
+# Cuts a version tag and a GitHub release with the GNOME extension bundle,
+# the Windows 11 clock (native exe and PowerShell scripts) and the macOS menu
+# bar app (universal .app bundle).
 #
 # Runs each platform's tests on its own runner first: the GNOME extension on
-# Ubuntu, the Windows clock on Windows. A release is only tagged when both
-# suites pass.
+# Ubuntu, the Windows clock on Windows, the macOS app on macOS. A release is
+# only tagged when all suites pass.
 #
 # Triggered automatically when extension or Windows code lands on main, or
 # manually with a chosen bump. The tag is the source of truth for the version;
@@ -25,6 +26,7 @@ on:
       - stylesheet.css
       - schemas/**
       - windows/**
+      - macos/**
       - .github/workflows/release.yml
   workflow_dispatch:
 
@@ -64,9 +66,62 @@ jobs:
       - name: Windows tray pricing tests
         run: cargo test --locked --manifest-path windows/rust/Cargo.toml --lib
 
+  macos:
+    name: Build macOS app
+    runs-on: macos-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Add Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Pricing and card model tests
+        run: cargo test --locked --manifest-path macos/rust/Cargo.toml --lib
+
+      - name: Build benchmark harness
+        run: cargo build --release --locked --features bench --manifest-path macos/rust/Cargo.toml
+
+      - name: Performance gate (model + layout)
+        run: |
+          set -euo pipefail
+          out="$(./macos/rust/target/release/deepseek-price-clock --bench 500)"
+          echo "$out"
+          mean="$(echo "$out" | awk '/^mean /{print $2}')"
+          test -n "$mean"
+          # One repaint happens at most once a second; fail if a tick's model
+          # build plus text layout averages above 5 ms on the CI runner.
+          awk -v mean="$mean" 'BEGIN { if (mean > 5000000) { printf "perf gate failed: mean %d ns > 5000000 ns\n", mean; exit 1 } }'
+
+      - name: Build universal app bundle
+        run: ./macos/build-app.sh
+
+      - name: Verify bundle
+        run: |
+          set -euo pipefail
+          app="macos/dist/DeepSeekPriceClock.app"
+          bin="$app/Contents/MacOS/DeepSeekPriceClock"
+          zip="macos/dist/DeepSeekPriceClock-macos-universal.zip"
+          test -x "$bin"
+          lipo -info "$bin" | grep -q "x86_64"
+          lipo -info "$bin" | grep -q "arm64"
+          test -f "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          plutil -extract LSUIElement raw "$app/Contents/Info.plist" | grep -qx true
+          test -f "$app/Contents/Resources/AppIcon.icns"
+          unzip -t "$zip" >/dev/null
+          echo "Universal binary: $(stat -f%z "$bin") bytes"
+
+      - name: Upload app bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepseek-price-clock-macos-universal
+          path: macos/dist/DeepSeekPriceClock-macos-universal.zip
+          if-no-files-found: error
+
   release:
     name: Tag and release
-    needs: [test-linux, test-windows]
+    needs: [test-linux, test-windows, macos]
     runs-on: ubuntu-latest
     if: >-
       github.event_name == 'workflow_dispatch' ||
@@ -76,6 +131,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Download macOS app bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: deepseek-price-clock-macos-universal
+          path: dist
 
       - name: Install packaging tools
         run: |
@@ -233,6 +294,11 @@ jobs:
             echo
             echo "No installer, no admin rights, no dependencies."
             echo
+            echo "**macOS:** unzip \`DeepSeekPriceClock-macos-universal.zip\` and move"
+            echo "\`DeepSeekPriceClock.app\` to \`/Applications\` or \`~/Applications\`."
+            echo "The bundle is a universal Apple Silicon + Intel app, ad-hoc signed;"
+            echo "right-click -> **Open** once if Gatekeeper prompts."
+            echo
             echo "Full changelog: https://github.com/${GITHUB_REPOSITORY}/compare/${{ steps.version.outputs.tag }}...HEAD"
           } > "$RUNNER_TEMP/notes.md"
           cat "$RUNNER_TEMP/notes.md"
@@ -244,10 +310,12 @@ jobs:
         run: |
           set -euo pipefail
           test -f "${{ steps.native.outputs.exe }}"
+          test -f dist/DeepSeekPriceClock-macos-universal.zip
           gh release create "${{ steps.version.outputs.tag }}" \
             "${{ steps.bundle.outputs.bundle }}" \
             "${{ steps.windows.outputs.windows }}" \
             "${{ steps.native.outputs.exe }}" \
+            dist/DeepSeekPriceClock-macos-universal.zip \
             --title "DeepSeek Price Clock ${{ steps.version.outputs.version }}" \
             --notes-file "$RUNNER_TEMP/notes.md"
 
@@ -263,6 +331,7 @@ jobs:
           set -euo pipefail
           tag="${{ steps.version.outputs.tag }}"
           test -f "${{ steps.native.outputs.exe }}"
+          test -f dist/DeepSeekPriceClock-macos-universal.zip
 
           # Tagged but never released (an interrupted run): create it now.
           if ! gh release view "$tag" >/dev/null 2>&1; then
@@ -275,6 +344,7 @@ jobs:
             "${{ steps.bundle.outputs.bundle }}" \
             "${{ steps.windows.outputs.windows }}" \
             "${{ steps.native.outputs.exe }}" \
+            dist/DeepSeekPriceClock-macos-universal.zip \
             --clobber
 
           gh release edit "$tag" --notes-file "$RUNNER_TEMP/notes.md"
