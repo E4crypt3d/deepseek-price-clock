@@ -430,13 +430,20 @@ impl RectF {
 }
 
 /// Signed distance from a point to a rounded rectangle: negative inside.
+#[inline]
 fn round_rect_distance(px: f32, py: f32, rect: RectF, radius: f32) -> f32 {
     let half_w = rect.w / 2.0;
     let half_h = rect.h / 2.0;
     let r = radius.min(half_w).min(half_h).max(0.0);
     let qx = (px - (rect.x + half_w)).abs() - (half_w - r);
     let qy = (py - (rect.y + half_h)).abs() - (half_h - r);
-    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    // Most pixels are well inside the shape; skip the sqrt there (the result
+    // is exactly zero, as before).
+    let outside = if qx <= 0.0 && qy <= 0.0 {
+        0.0
+    } else {
+        (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
+    };
     outside + qx.max(qy).min(0.0) - r
 }
 
@@ -452,6 +459,7 @@ const SAMPLES: f32 = 4.0;
 /// every sample agrees: fully inside or fully outside. Testing that once first
 /// skips the loop for the overwhelming majority of a card's pixels, which is
 /// what made a single repaint cost ~175 ms.
+#[inline]
 fn rounded_coverage(px: f32, py: f32, rect: RectF, radius: f32) -> f32 {
     let centre = round_rect_distance(px + 0.5, py + 0.5, rect, radius);
     if centre <= -0.75 {
@@ -496,6 +504,7 @@ impl Canvas {
     /// frame — so the per-channel divide is hoisted to a single reciprocal and
     /// the `round`/`clamp` pair is replaced by `+ 0.5` plus a saturating cast.
     /// The result is the same value; the arithmetic is just cheaper.
+    #[inline]
     fn blend(&mut self, x: i32, y: i32, color: Ink) {
         let (x, y) = (x + self.ox, y + self.oy);
         if x < 0 || y < 0 || x >= self.w || y >= self.h || color.alpha <= 0.0 {
@@ -505,6 +514,16 @@ impl Canvas {
         let sa = color.alpha.clamp(0.0, 1.0);
         unsafe {
             let dst = self.bits.add(i);
+            // The card body, opaque shadow cutout and solid fills all arrive
+            // with alpha 1; source-over then reduces to a plain store. Skipping
+            // the divide/floats here is a large win over a full card repaint.
+            if sa >= 1.0 {
+                *dst.add(0) = color.rgb.2;
+                *dst.add(1) = color.rgb.1;
+                *dst.add(2) = color.rgb.0;
+                *dst.add(3) = 255;
+                return;
+            }
             let da = *dst.add(3) as f32 * (1.0 / 255.0);
             let oa = sa + da * (1.0 - sa);
             if oa <= 0.0 {
@@ -630,14 +649,46 @@ impl Canvas {
 
     /// Soft drop shadow: alpha falls off with the distance from a rounded
     /// rectangle, so the card floats instead of sitting in a hard-edged box.
-    fn shadow(&mut self, rect: RectF, radius: f32, blur: f32, color: Ink, strength: f32) {
+    /// The opaque card body is cut out: the card is painted over it next, so
+    /// blending shadow pixels there can never change a pixel and was most of
+    /// the shadow cost.
+    fn shadow(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        blur: f32,
+        color: Ink,
+        strength: f32,
+        cutout: RectF,
+        cutout_radius: f32,
+    ) {
         let x0 = (rect.x - blur).floor() as i32;
         let y0 = (rect.y - blur).floor() as i32;
         let x1 = (rect.right() + blur).ceil() as i32;
         let y1 = (rect.bottom() + blur).ceil() as i32;
+        // Any pixel centre inside this inset rectangle is strictly inside the
+        // opaque card (its distance is at most -radius), so it can be skipped
+        // with two comparisons and no distance math at all.
+        let inner_x0 = cutout.x + cutout_radius;
+        let inner_x1 = cutout.right() - cutout_radius;
+        let inner_y0 = cutout.y + cutout_radius;
+        let inner_y1 = cutout.bottom() - cutout_radius;
         for y in y0..y1 {
+            let fy = y as f32 + 0.5;
             for x in x0..x1 {
-                let d = round_rect_distance(x as f32 + 0.5, y as f32 + 0.5, rect, radius);
+                let fx = x as f32 + 0.5;
+                if fx >= inner_x0 && fx <= inner_x1 && fy >= inner_y0 && fy <= inner_y1 {
+                    continue;
+                }
+                if fx >= cutout.x
+                    && fx <= cutout.right()
+                    && fy >= cutout.y
+                    && fy <= cutout.bottom()
+                    && round_rect_distance(fx, fy, cutout, cutout_radius) <= -0.75
+                {
+                    continue;
+                }
+                let d = round_rect_distance(fx, fy, rect, radius);
                 if d > blur {
                     continue;
                 }
@@ -691,7 +742,9 @@ impl Canvas {
                     // Inside the card: already opaque and already straight-
                     // alpha, which is exactly what alpha 255 wants — leave the
                     // colour bytes alone so glyph smoothing survives intact.
-                    *p.add(3) = 255;
+                    if *p.add(3) != 255 {
+                        *p.add(3) = 255;
+                    }
                 }
             }
         }
@@ -1156,6 +1209,8 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
             18.0 * scale,
             colors.shade,
             colors.shadow_alpha,
+            card,
+            plan.radius,
         );
         // Reused buffer, zeroed: the card's shape is the same every frame but
         // the pixels under it are not, so stale coverage would show.
@@ -1163,8 +1218,36 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
         let mask = &mut surface.mask;
         {
             let (w, h) = (plan.card_w.ceil() as i32, plan.card_h.ceil() as i32);
+            // The straight-sided middle of the card is fully opaque and has
+            // coverage 1 for every pixel in this inset rectangle. Fill those
+            // rows as a flat u32 memset instead of running the distance field
+            // and blended paint over a quarter of a million pixels.
+            let ix0 = (card.x.ceil() as i32).max(0);
+            let ix1 = (card.right().floor() as i32).min(w);
+            let iy0 = ((card.y + plan.radius).ceil() as i32).max(0);
+            let iy1 = ((card.bottom() - plan.radius).floor() as i32).min(h);
+            let solid = u32::from_le_bytes([
+                colors.card.rgb.2,
+                colors.card.rgb.1,
+                colors.card.rgb.0,
+                255,
+            ]);
+            if ix1 > ix0 && iy1 > iy0 {
+                let pixels = std::slice::from_raw_parts_mut(
+                    surface.bits as *mut u32,
+                    (width * height) as usize,
+                );
+                for y in iy0..iy1 {
+                    let row = ((y + margin_top) * width + margin_x) as usize;
+                    pixels[row + ix0 as usize..row + ix1 as usize].fill(solid);
+                    mask[row + ix0 as usize..row + ix1 as usize].fill(255);
+                }
+            }
             for y in 0..h {
                 for x in 0..w {
+                    if y >= iy0 && y < iy1 && x >= ix0 && x < ix1 {
+                        continue;
+                    }
                     let coverage = rounded_coverage(x as f32, y as f32, card, plan.radius);
                     if coverage > 0.0 {
                         let i = ((y + margin_top) * width + x + margin_x) as usize;

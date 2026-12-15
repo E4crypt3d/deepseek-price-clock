@@ -210,6 +210,14 @@ pub fn current_window_start(now: i64) -> i64 {
     best.unwrap_or(now - 86400)
 }
 
+/// Delay until the next tray refresh. Normally capped at `cap_ms` (the old
+/// fixed 20 s), but when the next price flip is closer than that it wakes 50 ms
+/// after the flip instead of waiting out the rest of the interval.
+pub fn refresh_delay_ms(now_ms: i64, next_switch_secs: i64, cap_ms: i64) -> i64 {
+    let until = next_switch_secs.saturating_mul(1000).saturating_sub(now_ms);
+    (until + 50).clamp(50, cap_ms.max(50))
+}
+
 /// Compact countdown for the tray tooltip and notifications: 1h 23m, 4m, 42s.
 pub fn format_countdown(secs: i64) -> String {
     let secs = secs.max(0);
@@ -517,5 +525,24 @@ mod tests {
             now += 3600;
         }
         assert_eq!(samples, 17520);
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_delay_tracks_the_next_flip() {
+        // Far from a flip: keep the old 20 s cap instead of waking at 1 Hz.
+        assert_eq!(refresh_delay_ms(0, 100, 20_000), 20_000);
+        // Half a second before the flip, wake 50 ms after it, not up to 20 s late.
+        assert_eq!(refresh_delay_ms(100_000 - 500, 100, 20_000), 550);
+        // Already past the flip: retry almost immediately to observe new state.
+        assert_eq!(refresh_delay_ms(100_000 + 200, 100, 20_000), 50);
+        // A flip 5 s out fires just after it.
+        assert_eq!(refresh_delay_ms(0, 5, 20_000), 5_050);
+        // Never returns a zero/negative timer interval.
+        assert!(refresh_delay_ms(i64::MAX - 10, 0, 20_000) >= 50);
     }
 }

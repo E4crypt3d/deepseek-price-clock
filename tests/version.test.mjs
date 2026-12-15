@@ -21,9 +21,11 @@ const version = () => JSON.parse(read('package.json')).version;
 
 test('package.json and Cargo.toml agree on the version', () => {
     const pkg = version();
-    const cargo = read('windows/rust/Cargo.toml').match(/^version = "(.*)"/m);
-    assert.ok(cargo, 'Cargo.toml has no version line');
-    assert.equal(cargo[1], pkg);
+    for (const manifest of ['windows/rust/Cargo.toml', 'macos/rust/Cargo.toml']) {
+        const cargo = read(manifest).match(/^version = "(.*)"/m);
+        assert.ok(cargo, `${manifest} has no version line`);
+        assert.equal(cargo[1], pkg, manifest);
+    }
 });
 
 test('the changelog has an entry for the current version', () => {

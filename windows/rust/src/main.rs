@@ -232,6 +232,13 @@ mod win {
             self.autostart = autostart_enabled();
             let left = pricing::format_countdown(next.time - now);
 
+            // One-shot adaptive timer: wake at most every REFRESH_MS, and wake
+            // 50 ms after a price flip instead of up to 20 s late.
+            let delay = pricing::refresh_delay_ms(now_ms(), next.time, REFRESH_MS as i64) as u32;
+            unsafe {
+                SetTimer(self.hwnd, TIMER_REFRESH, delay, None);
+            }
+
             let icon = self.icon.get(kind.is_peak(), self.dark);
             self.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             self.nid.hIcon = icon;
@@ -341,7 +348,9 @@ mod win {
                 ReleaseDC(null_mut(), screen);
             }
 
-            self.hits = card.hits.clone();
+            // Reuse the click-area vector's allocation on every repaint.
+            self.hits.clear();
+            self.hits.extend_from_slice(&card.hits);
 
             if !self.shown {
                 unsafe {
@@ -939,7 +948,6 @@ mod win {
 
             *APP.0.get() = Some(App::new(hwnd));
             with_app(|app| app.refresh_tray());
-            SetTimer(hwnd, TIMER_REFRESH, REFRESH_MS, None);
 
             let mut msg: MSG = zeroed();
             // GetMessageW returns 0 on WM_QUIT and -1 on error; either ends the loop.
@@ -1418,6 +1426,10 @@ mod win {
             let mask_row = (((size + 31) / 32) * 4) as usize;
             let mask_bits = vec![0u8; mask_row * size as usize];
             let mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr() as *const c_void);
+            if mask.is_null() {
+                DeleteObject(colour);
+                return null_mut();
+            }
             let icon_info = ICONINFO {
                 fIcon: 1,
                 xHotspot: 0,

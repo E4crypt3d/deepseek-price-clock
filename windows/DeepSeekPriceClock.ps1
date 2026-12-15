@@ -169,10 +169,16 @@ function Update-Clock {
     $now = [DateTimeOffset]::UtcNow
     $kind = Get-PriceKind $now
     $status = Get-StatusText $kind
-    $next = Get-NextSwitch $now
+    # One window-list scan supplies both the current countdown and the four menu
+    # rows; Get-NextSwitch used to scan the same schedule a second time.
+    $switches = @(Get-NextSwitches -Time $now -Count 4)
+    $next = $switches[0]
     $left = Format-Countdown ($next.Time - $now)
 
-    $tray.Icon = if ($kind -eq 'peak') { $script:PeakIcon } else { $script:OffIcon }
+    $icon = if ($kind -eq 'peak') { $script:PeakIcon } else { $script:OffIcon }
+    if (-not [object]::ReferenceEquals($tray.Icon, $icon)) {
+        $tray.Icon = $icon
+    }
     $headerItem.Text = $status
     $countdownItem.Text = '{0} until {1}, {2} from now' -f $status, $next.Time.ToLocalTime().ToString('HH:mm'), $left
 
@@ -182,7 +188,6 @@ function Update-Clock {
     }
     $tray.Text = $text
 
-    $switches = @(Get-NextSwitches -Time $now -Count 4)
     for ($i = 0; $i -lt $script:SwitchItems.Count; $i++) {
         $switch = $switches[$i]
         $script:SwitchItems[$i].Text = '{0} {1}, in {2}' -f `
@@ -204,6 +209,15 @@ function Update-Clock {
         $tray.ShowBalloonTip(8000, $title, $body, [System.Windows.Forms.ToolTipIcon]::Info)
     }
     $script:LastKind = $kind
+
+    # Adaptive interval: far from a flip this is still 20 s; near one it wakes
+    # 50 ms after the flip rather than up to 20 s late.
+    if ($script:Timer) {
+        $delay = Get-RefreshDelayMs -Now $now -NextSwitch $next.Time
+        if ($script:Timer.Interval -ne $delay) {
+            $script:Timer.Interval = $delay
+        }
+    }
 }
 
 $script:Timer = New-Object System.Windows.Forms.Timer

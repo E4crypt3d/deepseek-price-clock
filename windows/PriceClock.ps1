@@ -209,6 +209,23 @@ function Format-Countdown {
     '{0}s' -f [int][math]::Floor($Span.TotalSeconds)
 }
 
+# Delay until the next tray refresh: capped at 20 s as before, but when the
+# next flip is closer, wake 50 ms after it instead of waiting out the interval.
+function Get-RefreshDelayMs {
+    param(
+        [DateTimeOffset]$Now,
+        [DateTimeOffset]$NextSwitch,
+        [int]$MaxMs = 20000
+    )
+    if ($MaxMs -lt 50) { $MaxMs = 50 }
+    $deltaTicks = $NextSwitch.UtcTicks - $Now.UtcTicks
+    $untilMs = [int][math]::Floor($deltaTicks / [double][TimeSpan]::TicksPerMillisecond)
+    $delay = $untilMs + 50
+    if ($delay -lt 50) { $delay = 50 }
+    if ($delay -gt $MaxMs) { $delay = $MaxMs }
+    $delay
+}
+
 function Get-StatusText {
     param([string]$Kind)
     if ($Kind -eq 'peak') { 'Peak' } else { 'Off-peak' }

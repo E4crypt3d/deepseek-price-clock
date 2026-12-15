@@ -4,16 +4,18 @@
 
 # DeepSeek Price Clock
 
-A GNOME Shell extension and a Windows 11 tray clock for DeepSeek's peak and
-off-peak API pricing: the same rules and the same clock on both.
+A GNOME Shell extension, a Windows 11 tray clock and a macOS menu bar app for
+DeepSeek's peak and off-peak API pricing: the same rules and the same clock on
+all three.
 
 DeepSeek charges roughly half price when it is off-peak. This keeps that fact in
-sight: a whale and a countdown in the GNOME top bar, or the same whale in the
-Windows notification area that opens the same clock as a card. Green means
-off-peak, red means peak, and both show how long is left.
+sight: a whale and a countdown in the GNOME top bar, the same whale in the
+Windows notification area, or a whale in the macOS menu bar that opens the same
+clock as a card. Green means off-peak, red means peak, and all show how long is
+left.
 
 **Jump to:** [Previews](#previews) · [What it shows](#what-it-shows) ·
-[Install](#install) · [Windows 11](#windows-11) ·
+[Install](#install) · [macOS](#macos) · [Windows 11](#windows-11) ·
 [Pricing rules](#pricing-rules-implemented) · [Tests](#tests) · [Files](#files) ·
 [Changelog](CHANGELOG.md)
 
@@ -60,7 +62,8 @@ typeface; on Windows the card is drawn in Segoe UI.*
 **GNOME** puts the whale and the countdown in the top bar: `3:12` counting
 down to the next flip, and `12:45` once under an hour. **Windows** has no supported way to put live
 text in the taskbar, so the tray icon's tooltip carries the countdown and
-clicking the whale opens the card.
+clicking the whale opens the card. **macOS** does the same in the menu bar: the
+whale's tooltip carries the countdown and clicking it opens the card.
 
 **Click the indicator or the whale** for:
 
@@ -75,9 +78,9 @@ clicking the whale opens the card.
 - links to DeepSeek's official pricing page and to the project on GitHub, with
   the octocat beside it
 
-On Windows the card adds a **Start with Windows** switch, a small octocat
-button for GitHub, and **Quit**, and remembers the notification, Local/UTC and
-12/24-hour choices between sessions.
+On Windows and macOS the card adds a **Start with Windows** / **Start at login**
+switch, a small octocat button for GitHub, and **Quit**, and remembers the
+notification, Local/UTC and 12/24-hour choices between sessions.
 
 ## Install
 
@@ -113,6 +116,39 @@ Requirements: GNOME Shell 45–51 with `glib-compile-schemas` and `gnome-extensi
 
 Update after `git pull`: re-run `./install.sh` and log out and back in again.
 
+## macOS
+
+The same clock runs from the [`macos/`](macos/) folder as a native Rust menu bar
+app. It is self-contained and built by its own workflow, separate from the
+Windows and GNOME pipelines. No installer, no admin rights, no service, no
+webview.
+
+Download `DeepSeekPriceClock-macos-universal.zip` from the release page, unzip
+it and move `DeepSeekPriceClock.app` into `/Applications` or `~/Applications`.
+Or install the latest release in one line:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/E4crypt3d/deepseek-price-clock/main/macos/install.sh | bash
+```
+
+The bundle is a universal binary (Apple Silicon and Intel) and ad-hoc signed,
+not notarised; if macOS quarantines it, right-click → **Open** once or run
+`xattr -dr com.apple.quarantine ~/Applications/DeepSeekPriceClock.app`. Use
+**Start at login** in the card to manage a per-user LaunchAgent, and **Quit** to
+stop it.
+
+From source (on macOS with Xcode command line tools and Rust):
+
+```bash
+./macos/build-app.sh
+open macos/dist/DeepSeekPriceClock.app
+```
+
+Performance is part of the build: no webview, a 20 s tray timer, a 1 s card
+timer only while the card is open, cached fonts and icon, and a CI benchmark gate
+on the per-tick model build and layout. See [`macos/README.md`](macos/README.md)
+for details, tests and the files.
+
 ## Windows 11
 
 The same clock runs from the [`windows/`](windows/) folder. There are two builds:
@@ -144,11 +180,11 @@ command and the test commands.
 
 ## Light and dark
 
-Both platforms follow the system theme: GNOME uses the shell's light or dark
-variant, Windows uses the app theme. Colors switch automatically when you change
+All three platforms follow the system theme: GNOME uses the shell's light or
+dark variant, Windows uses the app theme, macOS follows the system appearance. Colors switch automatically when you change
 it, and live if you flip it while the popup is open. The panel keeps a green/red
 countdown with enough contrast on either theme, and the timeline and its "now"
-marker are drawn in the matching palette. The Windows card has its own light and
+marker are drawn in the matching palette. The Windows and macOS cards have their own light and
 dark palettes rather than inheriting a menu style.
 
 ## Pricing rules implemented
@@ -171,7 +207,8 @@ These mirror DeepSeek's billing windows and the upstream extension exactly:
 
 Each year the State Council publishes the next year's arrangement in early
 November. Add the dates to `CN_HOLIDAYS` in `price.js`, then re-run
-`./install.sh`. The Windows pricing modules have their own copy of the same list.
+`./install.sh`. The Windows and macOS pricing modules each have their own copy
+of the same list (`macos/rust/src/pricing.rs` for macOS).
 
 ## Tests
 
@@ -193,6 +230,15 @@ PowerShell checks. Both sweep 17,520 hourly instants over 2026 and 2027 and
 assert every reported flip is real, matching `price.js`. See
 [`windows/README.md`](windows/README.md) for the commands.
 
+The macOS app is tested the same way, independently of the other platforms:
+
+```bash
+cargo test --manifest-path macos/rust/Cargo.toml --lib
+```
+
+See [`macos/README.md`](macos/README.md) for the CI benchmark and the universal
+app build.
+
 ## Releases
 
 Every push that touches the extension code on `main` runs
@@ -208,6 +254,11 @@ A manual run from the Actions tab releases whatever version `package.json`
 holds. Add `[skip release]` to a commit message to land code without cutting a
 release.
 
+The macOS workflow (`.github/workflows/macos.yml`) runs independently on
+`macos/**` changes: pricing and model tests, the performance gate, and the
+universal app bundle. When a release is published it attaches
+`DeepSeekPriceClock-macos-universal.zip` to that release.
+
 ## Notifications
 
 The extension notifies you when pricing flips, at most once per flip, and only
@@ -216,7 +267,9 @@ fire a stale alert). The switch is in the menu; the setting is stored in GSettin
 under `org.gnome.shell.extensions.deepseek-price-clock` (`notify`, `timezone`).
 
 The Windows card has the same notification switch, shown as a normal toast, and
-stores it under `HKCU\Software\DeepSeekPriceClock`.
+stores it under `HKCU\Software\DeepSeekPriceClock`. The macOS card shows a
+macOS notification and stores its settings in `NSUserDefaults` (`Zone`, `Notify`,
+`Clock12`).
 
 ## Files
 
@@ -230,10 +283,13 @@ stores it under `HKCU\Software\DeepSeekPriceClock`.
 | `tests/price.test.mjs` | edge-case tests for the pricing logic (`npm test`) |
 | `docs/` | HTML/CSS source of the GNOME previews, and the rendered images above |
 | `windows/` | the Windows 11 clock: native Rust tray app with the card, PowerShell fallback, and their own tests |
+| `macos/` | the macOS menu bar app: native Rust/AppKit card, universal bundle script, tests and CI workflow |
 | `assets/deepseek_logo.svg` | the DeepSeek whale: the GNOME panel icon and the Windows tray mark |
 | `assets/github_logo.svg` | the GitHub mark used by both apps' links |
 | `windows/rust/assets/` | generated: the exe icon, the tray masks and the GitHub masks |
 | `windows/tools/make-icons.py` | rebuilds those assets from the SVGs in `assets/` |
+| `macos/rust/assets/` | generated: macOS whale masks, octocat PNGs and app icon |
+| `macos/tools/make-icons.py` | rebuilds the macOS assets from the SVGs in `assets/` |
 | `CHANGELOG.md` | release notes, newest first |
 
 ## Uninstall
@@ -246,6 +302,10 @@ rm -rf ~/.local/share/gnome-shell/extensions/deepseek-price-clock@e4crypt3d.gith
 Windows: **Quit** from the card, then delete the `.exe`. If you used
 `install.ps1`, also run `install.ps1 -Uninstall` to remove the Startup shortcut.
 
+macOS: turn off **Start at login** in the card (or remove
+`~/Library/LaunchAgents/com.e4crypt3d.deepseek-price-clock.plist`), **Quit**, then
+delete `DeepSeekPriceClock.app`.
+
 ## Credits
 
 This extension exists because of **[deepakness](https://github.com/deepakness)**, who
@@ -255,7 +315,7 @@ holiday handling, the countdown and flip-notification behaviour, and the per-mod
 rates in `price.js` were all taken from that project. See it first, and star it.
 
 - Original extension and pricing logic: [deepakness/deepseek-price-clock](https://github.com/deepakness/deepseek-price-clock), MIT © 2026 deepakness.
-- GNOME Shell port, menu, timeline and Windows card rendering: this repository.
+- GNOME Shell port, menu, timeline and Windows/macOS card rendering: this repository.
 - Holiday calendar: General Office of the State Council of the PRC.
 
 Not affiliated with DeepSeek.

@@ -231,6 +231,38 @@ export function displaySegments(now, offsetMinutes) {
     return merged;
 }
 
+// How long the indicator may sleep before its next tick. While the popup is
+// open the live countdown needs a tick per second; while it is closed and the
+// panel shows h:mm, a tick once a minute is enough. The next price flip is
+// still scheduled explicitly (plus a few ms of slack), so wakeups drop from
+// 1 Hz to ~1/min without making a flip wait for the timer.
+//
+// `nowMs` and `endMs` are Unix milliseconds; `endMs` is this window's end from
+// `currentWindow(now)` (a real switch instant).
+export const REFRESH_CAP_MS = 60000;
+export function refreshDelayMs(nowMs, endMs, menuOpen) {
+    const remaining = Math.max(0, endMs - nowMs);
+    // A displayed second changes when `floor(remaining / 1000)` drops.
+    const toNextSecond = (remaining % 1000) + 1;
+
+    let delay;
+    if (menuOpen || remaining < 3600000) {
+        // Open menu: h:mm:ss; closed panel in the last hour: m:ss.
+        delay = toNextSecond;
+    } else {
+        // Closed panel above one hour shows h:mm. Translating that label's next
+        // change into remaining-ms gives the next whole minute block; +1 lands
+        // just after the second where floor(sec/60) decreases.
+        const sec = Math.floor(remaining / 1000);
+        const nextMinuteBlock = Math.floor(sec / 60) * 60;
+        delay = remaining - nextMinuteBlock * 1000 + 1;
+    }
+
+    // Fire just after the flip so the new state is what `_tick` sees.
+    const toFlip = remaining + 50;
+    return Math.min(REFRESH_CAP_MS, Math.max(1, Math.min(delay, toFlip)));
+}
+
 // Rates per 1M tokens, from the popup's static table.
 export const MODELS = [
     {name: 'V4.1 Flash', off: ['$0.15', '$0.003', '$0.60'], peak: ['$0.30', '$0.006', '$1.20']},

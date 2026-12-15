@@ -105,6 +105,12 @@ Assert-Equal '4m' (Format-Countdown ([TimeSpan]::FromSeconds(270))) 'Countdown u
 Assert-Equal '42s' (Format-Countdown ([TimeSpan]::FromSeconds(42))) 'Countdown under a minute'
 Assert-Equal '0s' (Format-Countdown ([TimeSpan]::FromSeconds(-5))) 'Negative countdown clamps to zero'
 
+# --- Refresh scheduling -----------------------------------------------------
+
+Assert-Equal 20000 (Get-RefreshDelayMs -Now (At '2026-11-24T02:00:00Z') -NextSwitch (At '2026-11-24T04:00:00Z')) 'Far flip keeps the 20 s cap'
+Assert-Equal 550 (Get-RefreshDelayMs -Now (At '2026-11-24T03:59:59.450Z') -NextSwitch (At '2026-11-24T04:00:00Z')) 'Near flip wakes 50 ms after it'
+Assert-Equal 50 (Get-RefreshDelayMs -Now (At '2026-11-24T04:00:01Z') -NextSwitch (At '2026-11-24T04:00:00Z')) 'Past flip retries after 50 ms'
+
 # --- Invariants over two years ---------------------------------------------
 
 $cursor = At '2026-01-01T00:00:00Z'

@@ -1,0 +1,88 @@
+name: macOS
+
+# Builds, tests and benchmarks the macOS menu bar clock on Apple's runner.
+# Separate from release.yml so the GNOME and Windows pipelines stay untouched;
+# when a GitHub release is published it also attaches the universal app bundle.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - macos/**
+      - .github/workflows/macos.yml
+  pull_request:
+    paths:
+      - macos/**
+      - .github/workflows/macos.yml
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
+
+      - name: Add Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Pricing and card model tests
+        run: cargo test --locked --manifest-path macos/rust/Cargo.toml --lib
+
+      - name: Build benchmark harness
+        run: cargo build --release --locked --features bench --manifest-path macos/rust/Cargo.toml
+
+      - name: Performance gate (model + layout)
+        run: |
+          set -euo pipefail
+          out="$(./macos/rust/target/release/deepseek-price-clock --bench 500)"
+          echo "$out"
+          mean="$(echo "$out" | awk '/^mean /{print $2}')"
+          test -n "$mean"
+          # One repaint happens at most once a second; fail if a tick's model
+          # build plus text layout averages above 5 ms on the CI runner.
+          awk -v mean="$mean" 'BEGIN { if (mean > 5000000) { printf "perf gate failed: mean %d ns > 5000000 ns\n", mean; exit 1 } }'
+
+      - name: Build universal app bundle
+        run: ./macos/build-app.sh
+
+      - name: Verify bundle
+        run: |
+          set -euo pipefail
+          app="macos/dist/DeepSeekPriceClock.app"
+          bin="$app/Contents/MacOS/DeepSeekPriceClock"
+          zip="macos/dist/DeepSeekPriceClock-macos-universal.zip"
+          test -x "$bin"
+          lipo -info "$bin" | grep -q "x86_64"
+          lipo -info "$bin" | grep -q "arm64"
+          test -f "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          plutil -extract LSUIElement raw "$app/Contents/Info.plist" | grep -qx true
+          test -f "$app/Contents/Resources/AppIcon.icns"
+          unzip -t "$zip" >/dev/null
+          echo "Universal binary: $(stat -f%z "$bin") bytes"
+
+      - name: Upload app bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepseek-price-clock-macos-universal
+          path: macos/dist/DeepSeekPriceClock-macos-universal.zip
+          if-no-files-found: error
+
+      - name: Attach to GitHub release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" macos/dist/DeepSeekPriceClock-macos-universal.zip --clobber

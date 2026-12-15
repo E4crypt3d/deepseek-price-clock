@@ -9,6 +9,8 @@ schemas/gschemas.compiled
 /target/
 windows/rust/target/
 windows/DeepSeekPriceClock.exe
+macos/rust/target/
+macos/dist/
 
 # Editor and OS cruft
 .DS_Store

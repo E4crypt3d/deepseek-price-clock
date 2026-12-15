@@ -24,6 +24,7 @@ import {
     currentWindow,
     currentWindowStart,
     displaySegments,
+    refreshDelayMs,
     windowList,
 } from './price.js';
 
@@ -91,6 +92,13 @@ function setClass(actor, name, on) {
         actor.add_style_class_name(name);
     else if (!on && has)
         actor.remove_style_class_name(name);
+}
+
+// Avoid touching a label when its text did not change: setting the same
+// string still makes St re-run layout in some shell versions.
+function setText(actor, text) {
+    if (actor.text !== text)
+        actor.text = text;
 }
 
 function pad(n) {
@@ -178,6 +186,7 @@ export default class DeepSeekPriceClockExtension extends Extension {
         this._lastKind = this._settings.get_string('last-kind');
         this._timeoutId = null;
         this._windowRows = [];
+        this._windowsKey = null;
 
         this._button = new PanelMenu.Button(0.0, 'DeepSeek Price Clock', false);
         this._light = false;
@@ -201,10 +210,6 @@ export default class DeepSeekPriceClockExtension extends Extension {
         }
 
         this._tick();
-        this._timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
-            this._tick();
-            return GLib.SOURCE_CONTINUE;
-        });
     }
 
     disable() {
@@ -222,6 +227,7 @@ export default class DeepSeekPriceClockExtension extends Extension {
         this._button?.destroy();
         this._button = null;
         this._windowRows = [];
+        this._windowsKey = null;
         this._settings = null;
     }
 
@@ -268,10 +274,9 @@ export default class DeepSeekPriceClockExtension extends Extension {
         this._menuOpen = false;
         this._button.menu.connect('open-state-changed', (_menu, open) => {
             this._menuOpen = open;
-            // Refresh on open so the first frame shown is current, then stop
-            // doing menu work while it is closed.
-            if (open)
-                this._tick();
+            // Refresh on open so the first frame shown is current; on close,
+            // reschedule immediately so the timer stops ticking at 1 Hz.
+            this._tick();
         });
 
         this._buildHeader();
@@ -495,19 +500,11 @@ export default class DeepSeekPriceClockExtension extends Extension {
             ? 'UTC · all windows in UTC'
             : `Local time · GMT${this._offsetMinutes >= 0 ? '+' : '−'}${this._offsetString()}`;
 
-        for (const [zone, btn] of Object.entries(this._zoneButtons)) {
-            const active = zone === this._zone;
-            btn.remove_style_class_name('dsc-toggle-active');
-            if (active)
-                btn.add_style_class_name('dsc-toggle-active');
-        }
+        for (const [zone, btn] of Object.entries(this._zoneButtons))
+            setClass(btn, 'dsc-toggle-active', zone === this._zone);
 
-        for (const [format, btn] of Object.entries(this._formatButtons)) {
-            const active = (format === '12h') === this._twelve;
-            btn.remove_style_class_name('dsc-toggle-active');
-            if (active)
-                btn.add_style_class_name('dsc-toggle-active');
-        }
+        for (const [format, btn] of Object.entries(this._formatButtons))
+            setClass(btn, 'dsc-toggle-active', (format === '12h') === this._twelve);
     }
 
     _offsetString() {
@@ -524,11 +521,8 @@ export default class DeepSeekPriceClockExtension extends Extension {
             return;
         this._light = Main.getStyleVariant() === 'light';
         const actors = [this._button, this._button.menu?.actor];
-        for (const actor of actors.filter(a => a)) {
-            actor.remove_style_class_name('dsc-light');
-            if (this._light)
-                actor.add_style_class_name('dsc-light');
-        }
+        for (const actor of actors.filter(a => a))
+            setClass(actor, 'dsc-light', this._light);
         if (this._githubIcons)
             this._githubIcon.gicon = this._githubIcons[this._light ? 'light' : 'dark'];
         this._area?.queue_repaint();
@@ -562,17 +556,17 @@ export default class DeepSeekPriceClockExtension extends Extension {
             return;
 
         const now = new Date();
+        const nowMs = now.getTime();
         const win = currentWindow(now);
         const peak = win.kind === 'peak';
-        const remaining = win.end.getTime() - now.getTime();
+        const remaining = win.end.getTime() - nowMs;
 
         this._updateNotifications(now, win);
 
         // Panel: always on screen, so this is the only part that has to be
-        // updated every second. The icon gicon only changes when the state or
-        // the theme actually flips; the label text is the one allocation here
-        // and it is the same one that has always happened.
-        this._panelLabel.text = shortClock(remaining);
+        // updated while the menu is closed. Changing the label only when its
+        // text actually moves avoids pointless St relayouts.
+        setText(this._panelLabel, shortClock(remaining));
         setClass(this._panelLabel, 'dsc-panel-peak', peak);
         setClass(this._panelLabel, 'dsc-panel-off', !peak);
         const kind = peak ? 'peak' : 'off';
@@ -586,48 +580,71 @@ export default class DeepSeekPriceClockExtension extends Extension {
         // Everything past here is inside the popup. Doing it while the popup is
         // closed meant relayouting hidden labels and repainting a hidden
         // timeline every second for the whole uptime of the shell.
-        if (!this._menuOpen)
+        if (!this._menuOpen) {
+            this._scheduleNext(nowMs, win.end.getTime());
             return;
+        }
 
-        // Hero.
+        // Hero: only the countdown changes each second. The badge and the
+        // "Off-peak starts …" line are static for the window/minute and are
+        // refreshed in the minute-keyed block below with the GLib.DateTime work.
         setClass(this._dot, 'dsc-dot-peak', peak);
         setClass(this._dot, 'dsc-dot-off', !peak);
-        this._badgeLabel.text = peak ? 'Peak pricing' : 'Off-peak · half price';
-        this._countLabel.text = `${clock(remaining / 1000)} left`;
-        this._untilLabel.text = `${peak ? 'Off-peak' : 'Peak'} starts ${flipLabel(win.end, now, this._utc, this._twelve)}`;
+        setText(this._badgeLabel, peak ? 'Peak pricing' : 'Off-peak · half price');
+        setText(this._countLabel, `${clock(remaining / 1000)} left`);
 
         // Timeline.
         this._area.queue_repaint();
 
-        // Windows.
-        this._windowsCaption.text = `Price windows · ${this._utc ? 'UTC' : 'your time'}`;
-        const items = windowList(now, this._windowRows.length);
-        items.forEach((item, i) => {
-            const row = this._windowRows[i];
-            setClass(row.row, 'dsc-win-peak', item.kind === 'peak');
-            setClass(row.row, 'dsc-win-off', item.kind !== 'peak');
-            setClass(row.row, 'dsc-win-current', item.current);
-            row.kind.text = item.kind === 'peak' ? 'Peak' : 'Off-peak';
-            row.range.text = sameDay(item.start, item.end, this._utc)
-                ? `${timeLabel(item.start, this._utc, this._twelve)} – ${timeLabel(item.end, this._utc, this._twelve)}`
-                : `${dayTimeLabel(item.start, this._utc, this._twelve)} – ${dayTimeLabel(item.end, this._utc, this._twelve)}`;
-            row.meta.text = item.current
-                ? `${awayLabel(item.end.getTime() - now.getTime())} left`
-                : durationLabel(item.end.getTime() - item.start.getTime());
-        });
-
-        // Rates.
-        this._ratesLabel.text = `Paying now · ${peak ? 'peak' : 'off-peak'}`;
-        const current = peak ? 'peak' : 'off';
-        const next = peak ? 'off' : 'peak';
-        for (const {model, amounts} of this._rateAmounts) {
-            amounts.forEach((label, i) => {
-                label.text = model[current][i];
+        // Until label, windows and rates are static for a whole minute (and
+        // change on a flip, zone or format change); recompute their date
+        // formatting only when the minute, zone, format or UTC offset actually
+        // moves. The live countdown still ticks every second.
+        const windowsKey = `${Math.floor(nowMs / 60000)}:${this._zone}:${this._twelve}:${this._offsetMinutes}`;
+        if (this._windowsKey !== windowsKey) {
+            this._windowsKey = windowsKey;
+            setText(this._untilLabel, `${peak ? 'Off-peak' : 'Peak'} starts ${flipLabel(win.end, now, this._utc, this._twelve)}`);
+            setText(this._windowsCaption, `Price windows · ${this._utc ? 'UTC' : 'your time'}`);
+            const items = windowList(now, this._windowRows.length);
+            items.forEach((item, i) => {
+                const row = this._windowRows[i];
+                setClass(row.row, 'dsc-win-peak', item.kind === 'peak');
+                setClass(row.row, 'dsc-win-off', item.kind !== 'peak');
+                setClass(row.row, 'dsc-win-current', item.current);
+                setText(row.kind, item.kind === 'peak' ? 'Peak' : 'Off-peak');
+                setText(row.range, sameDay(item.start, item.end, this._utc)
+                    ? `${timeLabel(item.start, this._utc, this._twelve)} – ${timeLabel(item.end, this._utc, this._twelve)}`
+                    : `${dayTimeLabel(item.start, this._utc, this._twelve)} – ${dayTimeLabel(item.end, this._utc, this._twelve)}`);
+                setText(row.meta, item.current
+                    ? `${awayLabel(item.end.getTime() - nowMs)} left`
+                    : durationLabel(item.end.getTime() - item.start.getTime()));
             });
+
+            setText(this._ratesLabel, `Paying now · ${peak ? 'peak' : 'off-peak'}`);
+            const current = peak ? 'peak' : 'off';
+            const next = peak ? 'off' : 'peak';
+            for (const {model, amounts} of this._rateAmounts) {
+                amounts.forEach((label, i) => setText(label, model[current][i]));
+            }
+            const nextOf = MODELS.map(m => `${m.name} ${m[next].join(' / ')}`).join(' · ');
+            setText(this._nextRatesLabel,
+                `From ${flipLabel(win.end, now, this._utc, this._twelve)} · ${next === 'peak' ? 'peak' : 'off-peak'}: ${nextOf}`);
         }
-        const nextOf = MODELS.map(m => `${m.name} ${m[next].join(' / ')}`).join(' · ');
-        this._nextRatesLabel.text =
-            `From ${flipLabel(win.end, now, this._utc, this._twelve)} · ${next === 'peak' ? 'peak' : 'off-peak'}: ${nextOf}`;
+
+        this._scheduleNext(nowMs, win.end.getTime());
+    }
+
+    _scheduleNext(nowMs, endMs) {
+        if (this._timeoutId) {
+            GLib.source_remove(this._timeoutId);
+            this._timeoutId = null;
+        }
+        const delay = refreshDelayMs(nowMs, endMs, this._menuOpen);
+        this._timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+            this._timeoutId = null;
+            this._tick();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _updateNotifications(now, win) {

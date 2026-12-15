@@ -18,6 +18,8 @@ import {
     kindAtInstant,
     nextSwitch,
     nextSwitches,
+    refreshDelayMs,
+    REFRESH_CAP_MS,
     windowList,
 } from '../price.js';
 
@@ -281,4 +283,44 @@ test('peak rates are higher than off-peak for every model', () => {
             assert.ok(peak > off, `${model.name} column ${i}: peak ${peak} > off ${off}`);
         }
     }
+});
+
+test('refresh scheduler wakes for the flip and sleeps while the panel is slow', () => {
+    const now = Date.UTC(2026, 10, 25, 12, 0, 0);
+
+    // Open menu: live countdown, at most a second, aligned to the next second.
+    const openDelay = refreshDelayMs(now, now + 1234567, true);
+    assert.ok(openDelay >= 1 && openDelay <= 1000, `open delay ${openDelay}`);
+
+    // Closed above an hour: the h:mm label only changes per minute; sleep far
+    // longer than the old 1 Hz timer (5h 30s remaining -> 30.001 s to change).
+    const farDelay = refreshDelayMs(now, now + 5 * 3600000 + 30000, false);
+    assert.ok(farDelay > 1000, `closed delay ${farDelay} should be > 1 s`);
+    assert.ok(farDelay <= REFRESH_CAP_MS, `closed delay ${farDelay} capped`);
+    assert.equal(farDelay, 30001);
+
+    // A flip 500 ms away fires 1 ms after the flip, not up to a second late.
+    const nearDelay = refreshDelayMs(now, now + 500, false);
+    assert.ok(nearDelay >= 1 && nearDelay <= 501, `near delay ${nearDelay}`);
+});
+
+test('closed scheduler cuts idle wakeups over a full day', () => {
+    const count = startMs => {
+        let t = startMs;
+        const end = startMs + 86400000;
+        let ticks = 0;
+        while (t < end) {
+            const win = currentWindow(new Date(t));
+            const delay = refreshDelayMs(t, win.end.getTime(), false);
+            assert.ok(delay >= 1 && delay <= REFRESH_CAP_MS, `delay ${delay}`);
+            t += delay;
+            ticks++;
+        }
+        return ticks;
+    };
+    const weekday = count(Date.UTC(2026, 10, 25));
+    const weekend = count(Date.UTC(2026, 10, 28));
+    // The old fixed 1 Hz timer did 86,400 wakes a day.
+    assert.ok(weekday < 25000, `weekday ticks ${weekday} < 25000`);
+    assert.ok(weekend < 6000, `weekend ticks ${weekend} < 6000`);
 });

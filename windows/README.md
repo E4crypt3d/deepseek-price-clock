@@ -227,7 +227,7 @@ cargo build --release --target x86_64-pc-windows-gnu --features bench
 
 ```
 iterations 500
-mean 27966722 ns   p50 27539100   p95 30222800   p99 36204400   max 38192000
+mean 8476422 ns   p50 7773600   p95 12006800   p99 13741100   max 16524500
 ```
 
 The mode is behind the `bench` feature so the shipped binary does not carry it.
@@ -243,9 +243,10 @@ It costs about 12 KB, mostly the timing and formatting code.
 - The card is drawn into one reusable bitmap and one font set that live as long
   as the app does, so an open card allocates nothing per tick and a closed one
   allocates nothing at all. GDI objects are freed when they are replaced.
-- The tray timer fires every 20 seconds, which keeps the tooltip honest and
-  catches a price flip promptly. The card has its own one second timer while it
-  is open, so its countdown ticks live, and does no work once closed.
+- The tray timer is one-shot and adaptive: at most every 20 seconds, or 50 ms
+  after a price flip instead of waiting out the interval. The card has its own
+  one second timer while it is open, so its countdown ticks live, and does no
+  work once closed.
 - Nothing leaves your machine and nothing is fetched from the network apart from
   the pricing page if you click it.
 

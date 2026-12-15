@@ -1,0 +1,32 @@
+[package]
+name = "deepseek-price-clock-macos"
+version = "1.1.1"
+edition = "2021"
+description = "macOS menu bar clock for DeepSeek API peak and off-peak pricing"
+license = "MIT"
+repository = "https://github.com/E4crypt3d/deepseek-price-clock"
+
+[lib]
+name = "deepseek_price_clock_macos"
+path = "src/lib.rs"
+
+[[bin]]
+name = "deepseek-price-clock"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[features]
+bench = []
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tray-icon = { version = "0.24", default-features = false }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSAttributedString", "NSData", "NSDictionary", "NSGeometry", "NSNotification", "NSString", "NSUserDefaults", "NSValue", "NSArray", "NSDate", "NSTimeZone", "NSURL", "NSProcessInfo", "NSTimer", "NSUserNotification"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSRunningApplication", "NSWindow", "NSPanel", "NSView", "NSControl", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSButton", "NSColor", "NSFont", "NSFontDescriptor", "NSImage", "NSEvent", "NSGraphicsContext", "NSBezierPath", "NSScreen", "NSText", "NSWorkspace", "NSGraphics", "NSStringDrawing", "NSTrackingArea", "NSResponder", "NSInterfaceStyle", "NSWindowController", "NSMenu", "NSMenuItem", "NSAppearance"] }
+libc = "0.2"
