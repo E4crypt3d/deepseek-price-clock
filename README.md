@@ -90,13 +90,15 @@ unzipping:
 ```bash
 curl -fsSL -o /tmp/dsc.zip \
   "https://github.com/E4crypt3d/deepseek-price-clock/releases/latest/download/deepseek-price-clock@e4crypt3d.github.io.shell-extension.zip" \
-  && gnome-extensions install --force /tmp/dsc.zip
+  && gnome-extensions install --force /tmp/dsc.zip \
+  && gnome-extensions enable deepseek-price-clock@e4crypt3d.github.io
 ```
 
 Or install a zip you already have:
 
 ```bash
-gnome-extensions install --force deepseek-price-clock@e4crypt3d.github.io.shell-extension.zip
+gnome-extensions install --force deepseek-price-clock@e4crypt3d.github.io.shell-extension.zip \
+  && gnome-extensions enable deepseek-price-clock@e4crypt3d.github.io
 ```
 
 Or from source:
@@ -108,8 +110,12 @@ cd deepseek-price-clock
 ```
 
 Then **log out and back in**. GNOME only scans the extensions directory at login,
-so a hand-installed extension cannot be hot-loaded. It is already enabled, so it
-appears at the right end of the top bar after the login.
+so a hand-installed extension cannot be hot-loaded — that relogin is also when
+updated code replaces the version already running. The `enable` step above is
+not optional: `gnome-extensions install` only copies the files in, it does not
+add the extension to your enabled list. Enabling records it there, so it appears
+at the right end of the top bar at the next login (or immediately, if the shell
+already knows the extension from an earlier install).
 
 Requirements: GNOME Shell 45–51 with `glib-compile-schemas` and `gnome-extensions`
 (part of `glib2`/`gnome-shell`). Tested on Ubuntu with GNOME Shell 50.1 on Wayland.

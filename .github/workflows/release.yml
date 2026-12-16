@@ -271,9 +271,10 @@ jobs:
             echo
             echo '```'
             echo "gnome-extensions install --force ${asset}"
+            echo "gnome-extensions enable deepseek-price-clock@e4crypt3d.github.io"
             echo '```'
             echo
-            echo "Then log out and back in, and enable **DeepSeek Price Clock** in the Extensions app."
+            echo "Installing does not enable the extension, hence the second command (or enable **DeepSeek Price Clock** in the Extensions app). Then log out and back in so the shell picks up the new files."
             echo
             echo "Or unpack it yourself into \`~/.local/share/gnome-shell/extensions/\`."
             echo
