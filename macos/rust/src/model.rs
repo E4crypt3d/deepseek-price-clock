@@ -17,6 +17,8 @@ pub enum Action {
     Clock12,
     OpenPricing,
     OpenGithub,
+    /// The tiny version/update pill in the header.
+    CheckUpdates,
     Quit,
 }
 
@@ -61,6 +63,8 @@ pub struct Model {
     pub notify: bool,
     pub autostart: bool,
     pub twelve_hour: bool,
+    /// Tiny header line: current version and the check/update status.
+    pub update_line: String,
     pub hover: Option<Action>,
 }
 
@@ -223,6 +227,7 @@ pub fn build_model(
         notify,
         autostart,
         twelve_hour,
+        update_line: format!("v{} ↻", env!("CARGO_PKG_VERSION")),
         hover,
     }
 }

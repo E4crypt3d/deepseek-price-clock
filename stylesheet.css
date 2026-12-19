@@ -27,6 +27,37 @@
     padding: 0 8px 0 0;
 }
 
+/* GitHub link and the tiny version/update button share the last row, so the
+ * version and manual checker add no menu height or width. */
+.dsc-links-row {
+    spacing: 4px;
+}
+
+.dsc-link-content {
+    spacing: 0;
+}
+
+.dsc-link-btn,
+.dsc-update-btn {
+    padding: 2px 4px;
+    border-radius: 4px;
+    background-color: transparent;
+}
+
+.dsc-link-btn {
+    color: #e6e6e6;
+}
+
+.dsc-link-btn:hover,
+.dsc-update-btn:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.dsc-update-label {
+    font-size: 0.72em;
+    color: #9a9a9a;
+}
+
 .dsc-panel-off {
     color: #57e389;
 }
@@ -223,8 +254,18 @@
 .dsc-light .dsc-caption,
 .dsc-light .dsc-until,
 .dsc-light .dsc-win-meta,
-.dsc-light .dsc-next-rates {
+.dsc-light .dsc-next-rates,
+.dsc-light .dsc-update-label {
     color: #57606a;
+}
+
+.dsc-light .dsc-link-btn {
+    color: #1c1c1c;
+}
+
+.dsc-light .dsc-link-btn:hover,
+.dsc-light .dsc-update-btn:hover {
+    background-color: rgba(0, 0, 0, 0.06);
 }
 
 .dsc-light .dsc-tick {

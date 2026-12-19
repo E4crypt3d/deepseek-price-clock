@@ -8,7 +8,7 @@ DEST="${HOME}/.local/share/gnome-shell/extensions/${UUID}"
 
 rm -rf "${DEST}"
 mkdir -p "${DEST}/schemas"
-cp "${SRC}/extension.js" "${SRC}/price.js" "${SRC}/metadata.json" \
+cp "${SRC}/extension.js" "${SRC}/price.js" "${SRC}/update.js" "${SRC}/metadata.json" \
     "${SRC}/stylesheet.css" "${DEST}/"
 cp "${SRC}/schemas/"*.xml "${DEST}/schemas/"
 glib-compile-schemas "${DEST}/schemas"

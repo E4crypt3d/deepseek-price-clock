@@ -2,6 +2,47 @@
 
 Everything that changed in DeepSeek Price Clock, newest first.
 
+## 1.3.0 - 19 December 2026
+
+### New
+
+- **Automatic updates, with a tiny manual check and the version in view.**
+  All three apps now check GitHub for a newer release once a day in the
+  background and install it without the user needing to do anything:
+  - **GNOME:** checks the latest release, downloads the extension bundle and
+    installs it with `gnome-extensions install --force`; the new version loads
+    at the next login. The current version and a refresh button sit in the
+    GitHub link row of the menu, so they add no height or width. Clicking the
+    version checks immediately and shows `Up to date`, `Check failed`, or the
+    version installed ready for the next login.
+  - **Windows:** checks the GitHub release API and downloads
+    `DeepSeekPriceClock.exe` over WinHTTP (no new dependencies). A hidden
+    PowerShell helper waits for the old process to exit, swaps the exe in place
+    (falling back to `%LOCALAPPDATA%\DeepSeekPriceClock` when the original
+    folder is not writable) and restarts it. The version and refresh control
+    share the existing second header row next to the 24h/12h pills; no card
+    size changes.
+  - **macOS:** checks the release API with the system `curl`, downloads and
+    unpacks the universal bundle with `ditto` before the running app exits
+    (validating the archive so a bad download never leaves the app missing),
+    then a detached helper replaces the `.app` in place or falls back to
+    `~/Applications`, clears quarantine and relaunches. Its version/update pill
+    shares the second header row next to the 24h/12h pills.
+  - **PowerShell fallback:** its version sits on the existing headline row
+    (no extra menu item); clicking the headline checks now, and a daily
+    background check updates the scripts in place and restarts the clock.
+  - Update checks are rate-limited to once a day, tolerate malformed JSON,
+    bad versions, HTTP errors, clock skew, oversized responses and offline
+    runs, and show a failed check only when requested manually.
+- **Version checking is tested.** `tests/update.test.mjs`, the Rust update
+  modules' unit tests and `tests/version.test.mjs` now cover version
+  comparison, release-tag parsing, update scheduling and the version copies
+  in `package.json`, `metadata.json`, both Cargo manifests and the PowerShell
+  script.
+
+Builds older than 1.3.0 have no updater yet, so update to 1.3.0 once manually;
+every later release arrives automatically.
+
 ## 1.2.0 - 15 December 2026
 
 ### New

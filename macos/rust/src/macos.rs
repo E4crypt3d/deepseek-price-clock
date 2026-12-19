@@ -3,9 +3,10 @@
 
 use std::cell::UnsafeCell;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
@@ -31,6 +32,7 @@ use deepseek_price_clock_macos::model::{
     build_model, now_secs, refresh_delay_ms, Action, Model, Zone,
 };
 use deepseek_price_clock_macos::pricing::{self, Kind};
+use deepseek_price_clock_macos::update;
 
 const APP_NAME: &str = "DeepSeek Price Clock";
 const LABEL: &str = "com.e4crypt3d.deepseek-price-clock";
@@ -40,11 +42,20 @@ const REFRESH_CAP_MS: i64 = 20_000;
 const POPUP_INTERVAL: f64 = 1.0;
 const TRAY_MASK: &[u8] = include_bytes!("../assets/deepseek-36.mask");
 const TRAY_SIZE: usize = 36;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct AppCell(UnsafeCell<Option<App>>);
 // SAFETY: only touched from the main thread (AppKit + tray events).
 unsafe impl Sync for AppCell {}
 static APP: AppCell = AppCell(UnsafeCell::new(None));
+
+enum UpdateResult {
+    UpToDate,
+    Updated { version: String, staged: PathBuf },
+    Failed,
+}
+
+static UPDATE_RESULT: Mutex<Option<UpdateResult>> = Mutex::new(None);
 
 /// Set while `orderOut` is running, so the synchronous `resignKeyWindow`
 /// callback does not do pointless work.
@@ -94,6 +105,11 @@ define_class!(
         #[unsafe(method(popupTick:))]
         fn popup_tick(&self, _timer: &NSTimer) {
             with_app(|app| app.on_popup_tick());
+        }
+
+        #[unsafe(method(updatePoll:))]
+        fn update_poll(&self, _timer: &NSTimer) {
+            with_app(|app| app.poll_update());
         }
     }
 );
@@ -181,6 +197,7 @@ pub struct App {
     pub(crate) model: Model,
     pub(crate) plan: Plan,
     plan_next_rates: String,
+    plan_update_line: String,
     pub(crate) fonts: Fonts,
     pub(crate) github_dark: Option<Retained<NSImage>>,
     pub(crate) github_light: Option<Retained<NSImage>>,
@@ -204,6 +221,14 @@ pub struct App {
     timer_target: Retained<TimerTarget>,
     tray_timer: Option<Retained<NSTimer>>,
     popup_timer: Option<Retained<NSTimer>>,
+    update_poll_timer: Option<Retained<NSTimer>>,
+    /// Tiny header line showing the version and update status.
+    update_line: String,
+    update_busy: bool,
+    /// True when the user asked for this check (or clicked while the
+    /// background check was already running), so the result is shown.
+    update_manual: bool,
+    last_update_check: i64,
 }
 
 impl App {
@@ -238,6 +263,7 @@ impl App {
         );
         let plan = layout(&model, &fonts);
         let plan_next_rates = model.next_rates.clone();
+        let plan_update_line = model.update_line.clone();
 
         let view = CardView::new(
             mtm,
@@ -287,6 +313,7 @@ impl App {
             model,
             plan,
             plan_next_rates,
+            plan_update_line,
             fonts,
             github_dark,
             github_light,
@@ -310,6 +337,12 @@ impl App {
             timer_target,
             tray_timer: None,
             popup_timer: None,
+            update_poll_timer: None,
+            update_line: idle_update_line(),
+            update_busy: false,
+            update_manual: false,
+            last_update_check: defaults.integerForKey(&NSString::from_str("LastUpdateCheck"))
+                as i64,
         };
         app.window_size = (app.plan.card_w, app.plan.card_h);
         app.refresh_tray();
@@ -329,6 +362,11 @@ impl App {
             }
         }
         self.autostart = autostart_enabled();
+        if !self.update_busy
+            && update::check_due(now, self.last_update_check, update::CHECK_INTERVAL_SECS)
+        {
+            self.start_update_check(false);
+        }
 
         let peak = kind.is_peak();
         if let Some(tray) = &self.tray {
@@ -385,7 +423,7 @@ impl App {
     fn refresh_card(&mut self, keep_origin: bool) -> bool {
         let now = now_secs();
         let offset = local_offset_minutes(now);
-        let model = build_model(
+        let mut model = build_model(
             now,
             offset,
             self.zone,
@@ -395,12 +433,15 @@ impl App {
             self.autostart,
             self.twelve_hour,
         );
-        // Card geometry only depends on the wrapped next-rates line (every
-        // other box has fixed dimensions). Keep the layout across ticks that
-        // do not change that line instead of re-measuring text every second.
-        if self.plan_next_rates != model.next_rates {
+        model.update_line = self.update_line.clone();
+        // Card geometry only depends on the wrapped next-rates line and the
+        // update line (every other box has fixed dimensions). Keep the layout
+        // across ticks that do not change either instead of re-measuring text
+        // every second.
+        if self.plan_next_rates != model.next_rates || self.plan_update_line != model.update_line {
             self.plan = layout(&model, &self.fonts);
             self.plan_next_rates = model.next_rates.clone();
+            self.plan_update_line = model.update_line.clone();
         }
         let new_size = (self.plan.card_w, self.plan.card_h);
         let size_changed = (new_size.0 - self.window_size.0).abs() > 0.01
@@ -528,13 +569,109 @@ impl App {
                 self.hide_card();
                 open_url(GITHUB_URL);
             }
+            Action::CheckUpdates => {
+                if self.update_busy {
+                    self.update_manual = true;
+                    if self.update_line == idle_update_line() {
+                        self.update_line = status_update_line("Checking…");
+                    }
+                } else {
+                    self.start_update_check(true);
+                }
+                if self.shown {
+                    self.refresh_card(true);
+                }
+            }
             Action::Quit => self.exit(),
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_busy {
+            if manual {
+                self.update_manual = true;
+            }
+            return;
+        }
+        self.update_busy = true;
+        self.update_manual = manual;
+        if manual {
+            self.update_line = status_update_line("Checking…");
+        }
+        std::thread::spawn(move || {
+            let result = perform_update_check();
+            if let Ok(mut slot) = UPDATE_RESULT.lock() {
+                *slot = Some(result);
+            }
+        });
+        if let Some(timer) = self.update_poll_timer.take() {
+            timer.invalidate();
+        }
+        let target = &self.timer_target;
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.25,
+                target,
+                sel!(updatePoll:),
+                None,
+                true,
+            )
+        };
+        self.update_poll_timer = Some(timer);
+    }
+
+    fn poll_update(&mut self) {
+        let Some(result) = UPDATE_RESULT.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        if let Some(timer) = self.update_poll_timer.take() {
+            timer.invalidate();
+        }
+        self.update_busy = false;
+        let manual = self.update_manual;
+        self.update_manual = false;
+        let now = now_secs();
+        self.last_update_check = now;
+        let defaults = NSUserDefaults::standardUserDefaults();
+        defaults.setInteger_forKey(now as isize, &NSString::from_str("LastUpdateCheck"));
+        match result {
+            UpdateResult::UpToDate => {
+                self.update_line = if manual {
+                    status_update_line("Up to date")
+                } else {
+                    idle_update_line()
+                };
+            }
+            UpdateResult::Failed => {
+                self.update_line = if manual {
+                    status_update_line("Check failed")
+                } else {
+                    idle_update_line()
+                };
+            }
+            UpdateResult::Updated { version, staged } => {
+                self.update_line = progress_update_line(&version);
+                if self.shown {
+                    self.refresh_card(true);
+                }
+                if apply_update(&staged, &self.exe) {
+                    self.exit();
+                    return;
+                }
+                self.update_line = status_update_line("Check failed");
+            }
+        }
+        if self.shown {
+            self.refresh_card(true);
         }
     }
 
     fn exit(&mut self) {
         self.hide_card();
         if let Some(timer) = self.tray_timer.take() {
+            timer.invalidate();
+        }
+        if let Some(timer) = self.update_poll_timer.take() {
             timer.invalidate();
         }
         self.tray = None;
@@ -609,6 +746,9 @@ define_class!(
                     timer.invalidate();
                 }
                 if let Some(timer) = app.tray_timer.take() {
+                    timer.invalidate();
+                }
+                if let Some(timer) = app.update_poll_timer.take() {
                     timer.invalidate();
                 }
                 app.tray = None;
@@ -912,6 +1052,226 @@ fn adopt_autostart(exe: &str) {
             let _ = launchctl(&["bootstrap", &uid, &path_str]);
         }
     }
+}
+
+// --------------------------------------------------------------------------
+// Self-update
+
+fn idle_update_line() -> String {
+    format!("v{VERSION} ↻")
+}
+
+fn status_update_line(status: &str) -> String {
+    format!("v{VERSION} · {status}")
+}
+
+fn progress_update_line(next: &str) -> String {
+    format!("v{VERSION} → v{next}…")
+}
+
+fn perform_update_check() -> UpdateResult {
+    let Some(json) = curl_get(update::RELEASE_API_URL, 1_000_000, "20") else {
+        return UpdateResult::Failed;
+    };
+    let json = String::from_utf8_lossy(&json);
+    let Some(tag) = update::release_tag(&json) else {
+        return UpdateResult::Failed;
+    };
+    if !update::is_newer(&tag, VERSION) {
+        return UpdateResult::UpToDate;
+    }
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let work = std::env::temp_dir().join(format!(
+        "dsc-update-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&work);
+    if fs::create_dir_all(&work).is_err() {
+        return UpdateResult::Failed;
+    }
+    let zip = work.join("app.zip");
+    let url = update::asset_url(&tag, update::ASSET);
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-time",
+        "120",
+        "--max-filesize",
+        "52428800",
+        "-H",
+    ])
+    .arg(format!("User-Agent: DeepSeekPriceClock/{VERSION}"))
+    .arg("-o")
+    .arg(&zip)
+    .arg(&url);
+    let ok = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let size = fs::metadata(&zip).map(|m| m.len()).unwrap_or(0);
+    let magic_ok = fs::read(&zip)
+        .map(|bytes| bytes.len() >= 1024 && bytes.starts_with(b"PK"))
+        .unwrap_or(false);
+    if !ok || size < 1024 || !magic_ok {
+        let _ = fs::remove_dir_all(&work);
+        return UpdateResult::Failed;
+    }
+    // Unpack and sanity-check the app before the running copy exits; a
+    // truncated or invalid download must never leave the user without a clock.
+    let extract = work.join("extract");
+    let unpacked = Command::new("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(&zip)
+        .arg(&extract)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let app = extract.join("DeepSeekPriceClock.app");
+    let binary = app
+        .join("Contents")
+        .join("MacOS")
+        .join("DeepSeekPriceClock");
+    if !unpacked || !binary.is_file() {
+        let _ = fs::remove_dir_all(&work);
+        return UpdateResult::Failed;
+    }
+    let _ = fs::remove_file(&zip);
+    let staged_app = work.join("DeepSeekPriceClock.app");
+    if fs::rename(&app, &staged_app).is_err() {
+        let _ = fs::remove_dir_all(&work);
+        return UpdateResult::Failed;
+    }
+    let _ = fs::remove_dir_all(&extract);
+    UpdateResult::Updated {
+        version,
+        staged: work,
+    }
+}
+
+fn curl_get(url: &str, max_bytes: usize, timeout_secs: &str) -> Option<Vec<u8>> {
+    let out = Command::new("/usr/bin/curl")
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            timeout_secs,
+            "--max-filesize",
+        ])
+        .arg(max_bytes.to_string())
+        .arg("-H")
+        .arg(format!("User-Agent: DeepSeekPriceClock/{VERSION}"))
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() > max_bytes {
+        return None;
+    }
+    Some(out.stdout)
+}
+
+/// The running `.app` bundle containing `exe`, if the binary is inside one.
+fn app_bundle_for(exe: &str) -> Option<PathBuf> {
+    for ancestor in Path::new(exe).ancestors() {
+        if ancestor.extension().and_then(|e| e.to_str()) == Some("app") {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Wait for this process to exit, unpack the downloaded universal app over
+/// the current bundle (or `~/Applications` when the current location is not
+/// writable), clear quarantine and launch the new build.
+fn apply_update(staged: &Path, exe: &str) -> bool {
+    let pid = std::process::id();
+    let target = app_bundle_for(exe)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let target = if target.is_empty() {
+        "''".to_string()
+    } else {
+        sh_quote(&target)
+    };
+    let new = sh_quote(&staged.join("DeepSeekPriceClock.app").to_string_lossy());
+    let work = sh_quote(&staged.to_string_lossy());
+    let script = format!(
+        r#"(
+i=0
+while kill -0 {pid} 2>/dev/null; do
+  sleep 0.2
+  i=$((i + 1))
+  if [ "$i" -ge 150 ]; then exit 1; fi
+done
+NEW={new}
+TARGET={target}
+if [ -d "$NEW" ] && [ -n "$TARGET" ] && [ -w "$(dirname "$TARGET")" ]; then
+  rm -rf "$TARGET.old" "$TARGET.new"
+  if mv "$NEW" "$TARGET.new" 2>/dev/null; then
+    mv "$TARGET" "$TARGET.old" 2>/dev/null
+    if mv "$TARGET.new" "$TARGET" 2>/dev/null; then
+      rm -rf "$TARGET.old"
+      xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
+      open "$TARGET"
+      rm -rf {work}
+      exit 0
+    fi
+    mv "$TARGET.old" "$TARGET" 2>/dev/null
+    rm -rf "$TARGET.new"
+  fi
+fi
+if [ -d "$NEW" ]; then
+  DEST="$HOME/Applications/DeepSeekPriceClock.app"
+  mkdir -p "$HOME/Applications"
+  rm -rf "$DEST"
+  if mv "$NEW" "$DEST" 2>/dev/null; then
+    xattr -dr com.apple.quarantine "$DEST" 2>/dev/null
+    open "$DEST"
+    rm -rf {work}
+    exit 0
+  fi
+fi
+if [ -n "$TARGET" ] && [ -d "$TARGET.old" ] && [ ! -d "$TARGET" ]; then
+  mv "$TARGET.old" "$TARGET" 2>/dev/null
+fi
+if [ -n "$TARGET" ] && [ -d "$TARGET" ]; then open "$TARGET"; fi
+rm -rf {work}
+)"#,
+        pid = pid,
+        new = new,
+        target = target,
+        work = work,
+    );
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 // --------------------------------------------------------------------------

@@ -17,6 +17,10 @@ clock. No installer, no admin rights, no background service, no webview.
 
 Download `DeepSeekPriceClock-macos-universal.zip` from the release page, unzip
 it, and move `DeepSeekPriceClock.app` to `/Applications` (or `~/Applications`).
+The app checks GitHub once a day, downloads and validates the newer universal
+bundle first, swaps it in place (falling back to `~/Applications` if the folder
+is not writable), clears quarantine and relaunches. The version pill in the
+header row checks immediately.
 Or use the one-line install script:
 
 ```bash
@@ -63,8 +67,10 @@ same script on a macOS runner and attaches the zip to the GitHub release.
 - **Notify me when prices switch** (remembered under `Notify`) raises a macOS
   notification, at most once per flip.
 - **Open pricing page** opens DeepSeek's pricing docs; the octocat button opens
-  the repository. **Start at login** toggles the LaunchAgent. **Quit** stops the
-  clock.
+  the repository. The tiny pill in the second header row shows the version and
+  is also the manual update button; the app also checks once a day in the
+  background and relaunches into a newer release by itself. **Start at login**
+  toggles the LaunchAgent. **Quit** stops the clock.
 
 ## Performance
 
@@ -139,6 +145,7 @@ The same rules as the GNOME extension and the Windows clock, ported from
 | `rust/src/draw.rs` | AppKit card view, layout, hit areas, light/dark palettes |
 | `rust/src/model.rs` | Platform-neutral card model and formatting |
 | `rust/src/pricing.rs` | Pricing rules (same table and tests as the other apps) |
+| `rust/src/update.rs` | Release-tag parsing, version comparison and update scheduling |
 | `rust/src/lib.rs` | Library exports for tests |
 | `rust/assets/` | Generated: whale masks, GitHub PNGs, app icon |
 | `tools/make-icons.py` | Rasterises the SVGs in `../assets/` into `rust/assets/` (standard library only) |

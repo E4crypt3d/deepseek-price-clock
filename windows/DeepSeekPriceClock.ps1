@@ -11,6 +11,7 @@
 param()
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -19,8 +20,13 @@ Add-Type -AssemblyName System.Drawing
 
 # Captured here because event handlers do not always see $PSCommandPath.
 $script:AppPath = $PSCommandPath
+$script:Version = '1.3.0'
 
 $PricingUrl = 'https://api-docs.deepseek.com/quick_start/pricing'
+$UpdateApiUrl = 'https://api.github.com/repos/E4crypt3d/deepseek-price-clock/releases/latest'
+$UpdateAssetUrl = 'https://github.com/E4crypt3d/deepseek-price-clock/releases/download/{0}/deepseek-price-clock-windows.zip'
+$UpdateUserAgent = 'DeepSeekPriceClock/' + $script:Version
+$UpdateIntervalSeconds = 86400
 $OffColor = [System.Drawing.Color]::FromArgb(87, 227, 137)
 $PeakColor = [System.Drawing.Color]::FromArgb(255, 123, 114)
 
@@ -79,8 +85,9 @@ function New-InfoItem {
 }
 
 $headerItem = New-Object System.Windows.Forms.ToolStripMenuItem 'Off-peak'
-$headerItem.Enabled = $false
 $headerItem.Font = New-Object System.Drawing.Font($headerItem.Font, [System.Drawing.FontStyle]::Bold)
+$headerItem.ToolTipText = 'Click to check for updates'
+$headerItem.add_Click({ Invoke-ManualUpdateCheck })
 $menu.Items.Add($headerItem) | Out-Null
 
 $countdownItem = New-Object System.Windows.Forms.ToolStripMenuItem 'Working out the schedule'
@@ -161,6 +168,183 @@ $exitItem.add_Click({
     [System.Windows.Forms.Application]::ExitThread()
 })
 
+# --- Updates ----------------------------------------------------------------
+# The native exe updates itself; this fallback keeps its scripts current in
+# the same way: a background GitHub release check once a day, plus a click on
+# the headline row for an immediate check. The version lives on that row, so
+# no menu space is added.
+
+function Get-LastUpdateCheck {
+    try {
+        $value = Get-ItemProperty -LiteralPath 'HKCU:\Software\DeepSeekPriceClock' -Name 'LastUpdateCheck' -ErrorAction Stop
+        return [int64]$value.LastUpdateCheck
+    }
+    catch {
+        return 0
+    }
+}
+
+function Set-LastUpdateCheck {
+    try {
+        $key = 'HKCU:\Software\DeepSeekPriceClock'
+        if (-not (Test-Path -LiteralPath $key)) {
+            New-Item -Path $key -Force | Out-Null
+        }
+        New-ItemProperty -LiteralPath $key -Name 'LastUpdateCheck' -Value ([int64]([DateTimeOffset]::UtcNow).ToUnixTimeSeconds()) -PropertyType DWord -Force | Out-Null
+    }
+    catch {
+    }
+}
+
+function Test-UpdateDue {
+    $now = [int64]([DateTimeOffset]::UtcNow).ToUnixTimeSeconds()
+    $last = Get-LastUpdateCheck
+    if ($last -le 0) { return $true }
+    if ($last -gt ($now + 300)) { return $true }
+    return (($now - $last) -ge $UpdateIntervalSeconds)
+}
+
+function Start-UpdateJob {
+    if ($script:UpdateJob) { return }
+    try {
+        $script:UpdateJob = Start-Job -ScriptBlock {
+            param($ApiUrl, $UserAgent)
+            try {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                $release = Invoke-RestMethod -Uri $ApiUrl `
+                    -UserAgent $UserAgent -Headers @{ 'Accept' = 'application/vnd.github+json' } `
+                    -TimeoutSec 20
+                [pscustomobject]@{ Tag = [string]$release.tag_name; Error = $null }
+            }
+            catch {
+                [pscustomobject]@{ Tag = $null; Error = $_.Exception.Message }
+            }
+        } -ArgumentList $UpdateApiUrl, $UpdateUserAgent
+    }
+    catch {
+        $script:UpdateJob = $null
+    }
+}
+
+function Test-NewerVersion {
+    param([string]$Tag)
+    $latest = $Tag.TrimStart('v', 'V')
+    try {
+        return (([version]$latest) -gt ([version]$script:Version))
+    }
+    catch {
+        return $false
+    }
+}
+
+function Restart-Clock {
+    $app = $script:AppPath.Replace("'", "''")
+    $launcher = Join-Path $env:TEMP ('dsc-relaunch-' + $PID + '.ps1')
+    $body = @"
+Start-Sleep -Milliseconds 700
+Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File', ('"' + '$app' + '"'))
+Remove-Item -LiteralPath '$launcher' -Force -ErrorAction SilentlyContinue
+"@
+    Set-Content -LiteralPath $launcher -Value $body -Encoding UTF8
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $launcher + '"')
+    )
+    if ($script:Timer) { $script:Timer.Stop() }
+    $tray.Visible = $false
+    $tray.Dispose()
+    [System.Windows.Forms.Application]::ExitThread()
+}
+
+function Install-Update {
+    param([string]$Tag)
+    $zip = Join-Path $env:TEMP ('dsc-update-' + $PID + '.zip')
+    $dir = Join-Path $env:TEMP ('dsc-update-' + $PID)
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri ($UpdateAssetUrl -f $Tag) -OutFile $zip `
+            -UserAgent $UpdateUserAgent -TimeoutSec 60
+        if ((Get-Item -LiteralPath $zip).Length -lt 1024) { throw 'download was empty' }
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+        Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+        $source = Join-Path $dir 'windows'
+        if (-not (Test-Path -LiteralPath (Join-Path $source 'DeepSeekPriceClock.ps1'))) {
+            throw 'update archive did not contain the clock scripts'
+        }
+        Get-ChildItem -LiteralPath $source -Filter '*.ps1' | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $PSScriptRoot $_.Name) -Force
+        }
+        $tests = Join-Path $source 'tests'
+        $localTests = Join-Path $PSScriptRoot 'tests'
+        if ((Test-Path -LiteralPath $tests) -and (Test-Path -LiteralPath $localTests)) {
+            Get-ChildItem -LiteralPath $tests -Filter '*.ps1' | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $localTests $_.Name) -Force
+            }
+        }
+        Set-LastUpdateCheck
+        Restart-Clock
+        return $true
+    }
+    catch {
+        if ($script:UpdateManual) {
+            $tray.ShowBalloonTip(4000, 'DeepSeek Price Clock', ('Update failed: ' + $_.Exception.Message), [System.Windows.Forms.ToolTipIcon]::Warning)
+        }
+        return $false
+    }
+    finally {
+        Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-ManualUpdateCheck {
+    if ($script:UpdateManual) { return }
+    $script:UpdateManual = $true
+    $tray.ShowBalloonTip(3000, 'DeepSeek Price Clock', ('Checking for updates (v' + $script:Version + ')...'), [System.Windows.Forms.ToolTipIcon]::Info)
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $release = Invoke-RestMethod -Uri $UpdateApiUrl `
+            -UserAgent $UpdateUserAgent -Headers @{ 'Accept' = 'application/vnd.github+json' } `
+            -TimeoutSec 20
+        $tag = [string]$release.tag_name
+        Set-LastUpdateCheck
+        if ($tag -and (Test-NewerVersion $tag)) {
+            if (-not (Install-Update $tag)) {
+                $script:UpdateManual = $false
+            }
+            return
+        }
+        $tray.ShowBalloonTip(4000, 'DeepSeek Price Clock', ('Up to date (v' + $script:Version + ')'), [System.Windows.Forms.ToolTipIcon]::Info)
+    }
+    catch {
+        $tray.ShowBalloonTip(4000, 'DeepSeek Price Clock', 'Update check failed', [System.Windows.Forms.ToolTipIcon]::Warning)
+    }
+    $script:UpdateManual = $false
+}
+
+function Update-BackgroundCheck {
+    if (-not $script:UpdateJob) {
+        if (Test-UpdateDue) { Start-UpdateJob }
+        return
+    }
+    if ($script:UpdateJob.State -ne 'Completed') { return }
+    $result = $null
+    try {
+        $result = Receive-Job -Job $script:UpdateJob -ErrorAction SilentlyContinue | Select-Object -Last 1
+    }
+    catch {
+        $result = $null
+    }
+    Remove-Job -Job $script:UpdateJob -Force -ErrorAction SilentlyContinue
+    $script:UpdateJob = $null
+    Set-LastUpdateCheck
+    if ($result -and $result.Tag -and (Test-NewerVersion $result.Tag)) {
+        Install-Update $result.Tag | Out-Null
+    }
+}
+
+$script:UpdateJob = $null
+$script:UpdateManual = $false
+
 # --- Refresh ----------------------------------------------------------------
 
 $script:LastKind = $null
@@ -179,7 +363,7 @@ function Update-Clock {
     if (-not [object]::ReferenceEquals($tray.Icon, $icon)) {
         $tray.Icon = $icon
     }
-    $headerItem.Text = $status
+    $headerItem.Text = '{0}  ·  v{1}' -f $status, $script:Version
     $countdownItem.Text = '{0} until {1}, {2} from now' -f $status, $next.Time.ToLocalTime().ToString('HH:mm'), $left
 
     $text = 'DeepSeek {0}, {1} left' -f $status.ToLowerInvariant(), $left
@@ -218,6 +402,7 @@ function Update-Clock {
             $script:Timer.Interval = $delay
         }
     }
+    Update-BackgroundCheck
 }
 
 $script:Timer = New-Object System.Windows.Forms.Timer

@@ -77,6 +77,19 @@ whale's tooltip carries the countdown and clicking it opens the card.
 - a switch for notifications when the price flips
 - links to DeepSeek's official pricing page and to the project on GitHub, with
   the octocat beside it
+- the version and a tiny update control tucked into an existing row (the GitHub
+  row in GNOME; the header row next to the 24h/12h pills on Windows and macOS;
+  the headline row in the PowerShell fallback), so it adds no width or height
+
+Each build checks GitHub for a newer release once a day in the background and
+installs it without asking. The tiny version control is also a manual checker:
+click it (or the PowerShell headline) to check now; it shows `Up to date`,
+`Check failed`, or the version being installed. GNOME installs the new bundle
+in place and picks it up at the next login; Windows swaps the `.exe` and
+relaunches; macOS replaces the `.app` bundle and relaunches; the PowerShell
+fallback updates its scripts and restarts. Checks are silent when automatic,
+tolerate clock skew, offline runs, rate limits and malformed responses, and
+never leave a partial download in place.
 
 On Windows and macOS the card adds a **Start with Windows** / **Start at login**
 switch, a small octocat button for GitHub, and **Quit**, and remembers the
@@ -121,6 +134,9 @@ Requirements: GNOME Shell 45–51 with `glib-compile-schemas` and `gnome-extensi
 (part of `glib2`/`gnome-shell`). Tested on Ubuntu with GNOME Shell 50.1 on Wayland.
 
 Update after `git pull`: re-run `./install.sh` and log out and back in again.
+Installed copies also update themselves: the extension checks GitHub once a
+day, installs any newer release bundle, and shows the pending version in the
+tiny version control on the GitHub row; the next login runs it.
 
 ## macOS
 
@@ -141,7 +157,11 @@ The bundle is a universal binary (Apple Silicon and Intel) and ad-hoc signed,
 not notarised; if macOS quarantines it, right-click → **Open** once or run
 `xattr -dr com.apple.quarantine ~/Applications/DeepSeekPriceClock.app`. Use
 **Start at login** in the card to manage a per-user LaunchAgent, and **Quit** to
-stop it.
+stop it. The app also checks GitHub once a day and updates itself: it downloads
+and unpacks the newer universal bundle first, swaps the `.app` in place (or into
+`~/Applications` if the current location is not writable), clears quarantine
+and relaunches. Click the tiny version pill in the header row to check
+immediately.
 
 From source (on macOS with Xcode command line tools and Rust):
 
@@ -179,6 +199,14 @@ Use **Start with Windows** in the card to have it come back at login, and **Quit
 to stop it. Only one copy runs at a time, and the whale comes back if Explorer
 restarts. Windows 11 hides new tray icons in the overflow chevron until you drag
 the whale onto the taskbar.
+
+The native clock checks GitHub once a day and updates itself silently through a
+hidden helper that waits for the old process to exit, replaces the exe (or
+installs to `%LOCALAPPDATA%\DeepSeekPriceClock` when the original folder is not
+writable), and relaunches. The PowerShell fallback does the same for its
+scripts and restarts from the existing headline row, which also shows the
+version. Click the tiny version pill on the card header (or the PS headline)
+to check immediately.
 
 The card follows the Windows app theme, light or dark, and is per-monitor DPI
 aware. See [`windows/README.md`](windows/README.md) for the details, the preview
@@ -265,6 +293,26 @@ The macOS workflow (`.github/workflows/macos.yml`) runs independently on
 universal app bundle. When a release is published it attaches
 `DeepSeekPriceClock-macos-universal.zip` to that release.
 
+## Updates
+
+All builds check the GitHub release API once a day and update themselves, with
+no user action required. Builds older than 1.3.0 do not have the updater yet,
+so each user updates to 1.3.0 once by hand (or installs it fresh); every later
+release arrives automatically. The check is rate-limited by a stored timestamp
+(GSettings for GNOME, `HKCU\Software\DeepSeekPriceClock\LastUpdateCheck` for
+Windows and the PowerShell fallback, `NSUserDefaults` for macOS), runs in the
+background, and treats errors, offline runs, malformed JSON, invalid tags and
+clock skew as retry-after-a-day failures rather than breaking the clock.
+
+The tiny version/update control is placed in an existing row so the menu and
+card keep their original width and height. Clicking it performs an immediate
+check. GNOME downloads and installs the extension bundle with
+`gnome-extensions install --force`; Windows downloads and validates the PE
+`DeepSeekPriceClock.exe` over WinHTTP and swaps it with a hidden PowerShell
+helper; macOS downloads and validates/unpacks the universal `.app` with `ditto`
+before swapping and relaunching; the PowerShell fallback updates its `.ps1`
+files from `deepseek-price-clock-windows.zip` and restarts.
+
 ## Notifications
 
 The extension notifies you when pricing flips, at most once per flip, and only
@@ -281,12 +329,15 @@ macOS notification and stores its settings in `NSUserDefaults` (`Zone`, `Notify`
 
 | File | Purpose |
 | --- | --- |
-| `extension.js` | panel button, menu, countdown timer, timeline drawing, notifications |
+| `extension.js` | panel button, menu, countdown timer, timeline drawing, notifications, update check |
 | `price.js` | pricing logic: windows, weekend/holiday rules, rate table |
+| `update.js` | release-tag parsing and version comparison for the GNOME update check |
 | `stylesheet.css` | menu and panel styling |
 | `schemas/*.gschema.xml` | GSettings schema (`notify`, `timezone`, `last-kind`) |
 | `install.sh` | copies the files into `~/.local/share/gnome-shell/extensions/` |
 | `tests/price.test.mjs` | edge-case tests for the pricing logic (`npm test`) |
+| `tests/update.test.mjs` | version/release-tag tests for the GNOME update check |
+| `tests/version.test.mjs` | keeps the version copies in package/manifest/metadata/PowerShell in sync |
 | `docs/` | HTML/CSS source of the GNOME previews, and the rendered images above |
 | `windows/` | the Windows 11 clock: native Rust tray app with the card, PowerShell fallback, and their own tests |
 | `macos/` | the macOS menu bar app: native Rust/AppKit card, universal bundle script, tests and CI workflow |

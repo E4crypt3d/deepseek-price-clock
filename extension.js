@@ -12,6 +12,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
+import Soup from 'gi://Soup?version=3.0';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
@@ -27,6 +28,13 @@ import {
     refreshDelayMs,
     windowList,
 } from './price.js';
+import {
+    RELEASES_API,
+    UPDATE_CHECK_INTERVAL_SECS,
+    bundleUrl,
+    isNewer,
+    releaseTag,
+} from './update.js';
 
 // A flip older than this when the shell notices it (laptop asleep) is skipped
 // rather than announced late.
@@ -187,6 +195,12 @@ export default class DeepSeekPriceClockExtension extends Extension {
         this._timeoutId = null;
         this._windowRows = [];
         this._windowsKey = null;
+        this._version = this.metadata['version-name'] ?? '0.0.0';
+        this._updateBusy = false;
+        this._updateManual = false;
+        this._updateTimerId = null;
+        this._updateGeneration = (this._updateGeneration ?? 0) + 1;
+        this._installedVersion = null;
 
         this._button = new PanelMenu.Button(0.0, 'DeepSeek Price Clock', false);
         this._light = false;
@@ -210,9 +224,22 @@ export default class DeepSeekPriceClockExtension extends Extension {
         }
 
         this._tick();
+
+        // Check for a newer release once a day in the background; a manual
+        // click on the version button checks immediately.
+        this._scheduleUpdateCheck();
     }
 
     disable() {
+        this._updateGeneration = (this._updateGeneration ?? 0) + 1;
+        if (this._updateTimerId) {
+            GLib.source_remove(this._updateTimerId);
+            this._updateTimerId = null;
+        }
+        this._updateButton = null;
+        this._updateLabel = null;
+        this._updateBusy = false;
+        this._updateManual = false;
         if (this._schemeSignals && this._stSettings) {
             for (const id of this._schemeSignals)
                 this._stSettings.disconnect(id);
@@ -302,25 +329,274 @@ export default class DeepSeekPriceClockExtension extends Extension {
         });
         this._button.menu.addMenuItem(link);
 
-        // The project's home, with the GitHub mark next to it. The icon is
-        // baked in the two menu foregrounds once, here, and swapped once per
-        // theme flip — never rebuilt per tick.
+        // The project's home, with the GitHub mark next to it, and the tiny
+        // version + update-check button sharing the same row so neither takes
+        // a line of its own. The icon is baked in the two menu foregrounds
+        // once, here, and swapped once per theme flip — never rebuilt per tick.
         this._githubIcons = {
             dark: svgIcon(GITHUB_PATH, GITHUB_SIZE, GITHUB_SIZE, MENU_TINTS.dark),
             light: svgIcon(GITHUB_PATH, GITHUB_SIZE, GITHUB_SIZE, MENU_TINTS.light),
         };
-        const github = new PopupMenu.PopupMenuItem('GitHub ↗');
+        const links = new PopupMenu.PopupBaseMenuItem({
+            reactive: false,
+            can_focus: false,
+            style_class: 'dsc-item',
+        });
+        const linksRow = new St.BoxLayout({x_expand: true, style_class: 'dsc-links-row'});
+
+        const github = new St.Button({style_class: 'dsc-link-btn', can_focus: true});
+        const githubContent = new St.BoxLayout({
+            style_class: 'dsc-link-content',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
         const githubIcon = new St.Icon({
             gicon: this._githubIcons.dark,
             style_class: 'dsc-github-icon',
             y_align: Clutter.ActorAlign.CENTER,
         });
-        github.insert_child_at_index(githubIcon, 0);
-        github.connect('activate', () => {
+        githubContent.add_child(githubIcon);
+        githubContent.add_child(new St.Label({
+            text: 'GitHub ↗',
+            style_class: 'dsc-link-label',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        github.set_child(githubContent);
+        github.connect('clicked', () => {
             Gio.AppInfo.launch_default_for_uri(GITHUB_URL, null);
         });
-        this._button.menu.addMenuItem(github);
+        linksRow.add_child(github);
+        linksRow.add_child(new St.Widget({x_expand: true}));
+
+        const updateLabel = new St.Label({
+            text: this._idleUpdateText(),
+            style_class: 'dsc-update-label',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        const update = new St.Button({
+            style_class: 'dsc-update-btn',
+            can_focus: true,
+        });
+        update.set_child(updateLabel);
+        update.connect('clicked', () => this._checkForUpdates(false));
+        linksRow.add_child(update);
+        links.add_child(linksRow);
+        this._button.menu.addMenuItem(links);
+
         this._githubIcon = githubIcon;
+        this._updateButton = update;
+        this._updateLabel = updateLabel;
+    }
+
+    _idleUpdateText() {
+        return `v${this._version} ↻`;
+    }
+
+    _setUpdateStatus(text) {
+        if (this._updateLabel)
+            setText(this._updateLabel, text);
+    }
+
+    _saveLastUpdateCheck() {
+        try {
+            this._settings?.set_int64('last-update-check', Math.floor(Date.now() / 1000));
+        } catch {
+            // Settings may already be gone if the extension was disabled mid-check.
+        }
+    }
+
+    _scheduleUpdateCheck() {
+        if (this._updateTimerId) {
+            GLib.source_remove(this._updateTimerId);
+            this._updateTimerId = null;
+        }
+        if (!this._button || !this._settings)
+            return;
+        let last = 0;
+        try {
+            last = this._settings.get_int64('last-update-check');
+        } catch {
+            last = 0;
+        }
+        const now = Math.floor(Date.now() / 1000);
+        const interval = UPDATE_CHECK_INTERVAL_SECS;
+        let delay;
+        if (last <= 0 || last > now + 300 || now - last >= interval)
+            delay = 5;
+        else
+            delay = Math.max(5, last + interval - now);
+        this._updateTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+            this._updateTimerId = null;
+            if (this._button && !this._updateBusy)
+                this._checkForUpdates(true);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _checkForUpdates(auto) {
+        if (!this._button)
+            return;
+        if (this._updateBusy) {
+            if (!auto) {
+                this._updateManual = true;
+                if (this._updateLabel?.text === this._idleUpdateText())
+                    this._setUpdateStatus(`v${this._version} · Checking…`);
+            }
+            return;
+        }
+        this._updateBusy = true;
+        this._updateManual = !auto;
+        const generation = this._updateGeneration;
+        const current = () => !!this._button && this._updateGeneration === generation;
+        if (!auto)
+            this._setUpdateStatus(`v${this._version} · Checking…`);
+        let message;
+        try {
+            message = Soup.Message.new('GET', RELEASES_API);
+        } catch {
+            message = null;
+        }
+        if (!message) {
+            this._finishUpdate(auto, 'failed');
+            return;
+        }
+        message.request_headers.append('User-Agent', `DeepSeekPriceClock/${this._version}`);
+        message.request_headers.append('Accept', 'application/vnd.github+json');
+        const session = new Soup.Session({timeout: 20});
+        session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, null, (_sess, res) => {
+            let tag = null;
+            try {
+                if (current() && message.get_status() === Soup.Status.OK) {
+                    const bytes = session.send_and_read_finish(res);
+                    if (bytes.get_size() <= 1_000_000)
+                        tag = releaseTag(new TextDecoder().decode(bytes.get_data()));
+                }
+            } catch {
+                // Reported below as a failed check.
+            }
+            if (!current())
+                return;
+            if (!tag) {
+                this._finishUpdate(auto, 'failed');
+                return;
+            }
+            const next = tag.replace(/^v/i, '');
+            if (this._installedVersion && tag === this._installedVersion) {
+                this._finishUpdate(auto, 'installed', next);
+                return;
+            }
+            if (!isNewer(tag, this._version)) {
+                this._finishUpdate(auto, 'uptodate');
+                return;
+            }
+            this._downloadUpdate(tag, auto, generation);
+        });
+    }
+
+    _downloadUpdate(tag, auto, generation) {
+        const next = tag.replace(/^v/i, '');
+        const current = () => !!this._button && this._updateGeneration === generation;
+        if (!current())
+            return;
+        this._setUpdateStatus(`v${this._version} → v${next}…`);
+        let message;
+        try {
+            message = Soup.Message.new('GET', bundleUrl(tag));
+        } catch {
+            message = null;
+        }
+        if (!message) {
+            this._finishUpdate(auto, 'failed');
+            return;
+        }
+        message.request_headers.append('User-Agent', `DeepSeekPriceClock/${this._version}`);
+        const session = new Soup.Session({timeout: 120});
+        session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, null, (_sess, res) => {
+            let bytes = null;
+            try {
+                if (current() && message.get_status() === Soup.Status.OK) {
+                    const got = session.send_and_read_finish(res);
+                    if (got.get_size() >= 1024 && got.get_size() <= 32 * 1024 * 1024)
+                        bytes = got;
+                }
+            } catch {
+                // Reported below as a failed check.
+            }
+            if (!current())
+                return;
+            if (!bytes) {
+                this._finishUpdate(auto, 'failed');
+                return;
+            }
+
+            let tmpDir = null;
+            let zipPath = null;
+            try {
+                tmpDir = GLib.dir_make_tmp('dsc-update-XXXXXX');
+                zipPath = GLib.build_filenamev([tmpDir, 'bundle.zip']);
+                if (!GLib.file_set_contents(zipPath, bytes.get_data()))
+                    throw new Error('could not write update bundle');
+                const proc = Gio.Subprocess.new(
+                    ['gnome-extensions', 'install', '--force', zipPath],
+                    Gio.SubprocessFlags.NONE
+                );
+                proc.wait_check_async(null, (subprocess, result) => {
+                    let ok = false;
+                    try {
+                        ok = subprocess.wait_check_finish(result);
+                    } catch {
+                        ok = false;
+                    }
+                    this._cleanupUpdateTemp(tmpDir, zipPath);
+                    if (!current())
+                        return;
+                    this._finishUpdate(auto, ok ? 'installed' : 'failed', next);
+                });
+            } catch {
+                this._cleanupUpdateTemp(tmpDir, zipPath);
+                if (current())
+                    this._finishUpdate(auto, 'failed');
+            }
+        });
+    }
+
+    _cleanupUpdateTemp(dir, file) {
+        if (file) {
+            try {
+                Gio.File.new_for_path(file).delete(null);
+            } catch {
+                // Best effort: the temp directory is in /tmp.
+            }
+        }
+        if (dir) {
+            try {
+                Gio.File.new_for_path(dir).delete(null);
+            } catch {
+                // Best effort: the shell's temp cleaner removes it later.
+            }
+        }
+    }
+
+    _finishUpdate(auto, outcome, version) {
+        this._updateBusy = false;
+        const manual = this._updateManual;
+        this._updateManual = false;
+        this._saveLastUpdateCheck();
+        if (!this._button)
+            return;
+        if (outcome === 'installed') {
+            this._installedVersion = version;
+            this._setUpdateStatus(`v${this._version} → v${version}`);
+            if (this._updateTimerId) {
+                GLib.source_remove(this._updateTimerId);
+                this._updateTimerId = null;
+            }
+            return;
+        }
+        if (outcome === 'uptodate')
+            this._setUpdateStatus(manual ? `v${this._version} · Up to date` : this._idleUpdateText());
+        else
+            this._setUpdateStatus(manual ? `v${this._version} · Check failed` : this._idleUpdateText());
+        this._scheduleUpdateCheck();
     }
 
     // A non-reactive menu item with a vertical box we can fill with widgets.

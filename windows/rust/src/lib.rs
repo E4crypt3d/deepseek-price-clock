@@ -4,3 +4,4 @@
 //! Windows dependency, so the tests run on any platform.
 
 pub mod pricing;
+pub mod update;

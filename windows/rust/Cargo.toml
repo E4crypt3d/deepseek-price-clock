@@ -1,6 +1,6 @@
 [package]
 name = "deepseek-price-clock"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "Tray clock for DeepSeek API peak and off-peak pricing"
 license = "MIT"
@@ -27,6 +27,7 @@ bench = []
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",

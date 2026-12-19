@@ -40,6 +40,8 @@ pub enum Action {
     Clock12,
     OpenPricing,
     OpenGithub,
+    /// The tiny version/update pill in the header.
+    CheckUpdates,
     Quit,
 }
 
@@ -86,6 +88,8 @@ pub struct Model {
     pub autostart: bool,
     /// 12-hour times instead of 24-hour.
     pub twelve_hour: bool,
+    /// Tiny header line: current version and the check/update status.
+    pub update_line: String,
     pub hover: Option<Action>,
 }
 
@@ -923,6 +927,8 @@ struct Plan {
     utc: RECT,
     clock24: RECT,
     clock12: RECT,
+    /// Tiny version/update pill between the zone caption and the format pills.
+    update: RECT,
     zone: RECT,
     dot: (f32, f32),
     badge: RECT,
@@ -984,7 +990,11 @@ fn plan(model: &Model, scale: f32, dc: HDC, fonts: &Fonts) -> Plan {
     let clock24 = rect(right - h12_w - s(2.0) - h24_w, y, h24_w, pill_h);
     hits.push((Action::Clock12, clock12));
     hits.push((Action::Clock24, clock24));
-    let zone = rect(pad, y, clock24.left as f32 - s(8.0) - pad, pill_h);
+    let update_text = unsafe { text_width(dc, fonts.tiny, &model.update_line) } as f32;
+    let update_w = update_text + s(12.0);
+    let update = rect(clock24.left as f32 - s(8.0) - update_w, y, update_w, pill_h);
+    let zone = rect(pad, y, update.left as f32 - s(8.0) - pad, pill_h);
+    hits.push((Action::CheckUpdates, update));
     y += pill_h + s(9.0);
 
     // Hero: status dot, badge, the countdown and when the next flip is.
@@ -1107,6 +1117,7 @@ fn plan(model: &Model, scale: f32, dc: HDC, fonts: &Fonts) -> Plan {
         utc,
         clock24,
         clock12,
+        update,
         zone,
         dot: (pad + s(7.5), dot_y),
         badge,
@@ -1226,12 +1237,8 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
             let ix1 = (card.right().floor() as i32).min(w);
             let iy0 = ((card.y + plan.radius).ceil() as i32).max(0);
             let iy1 = ((card.bottom() - plan.radius).floor() as i32).min(h);
-            let solid = u32::from_le_bytes([
-                colors.card.rgb.2,
-                colors.card.rgb.1,
-                colors.card.rgb.0,
-                255,
-            ]);
+            let solid =
+                u32::from_le_bytes([colors.card.rgb.2, colors.card.rgb.1, colors.card.rgb.0, 255]);
             if ix1 > ix0 && iy1 > iy0 {
                 let pixels = std::slice::from_raw_parts_mut(
                     surface.bits as *mut u32,
@@ -1279,6 +1286,7 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
         let utc_fg = draw_pill(&mut canvas, plan.utc, model.zone == Zone::Utc);
         let h24_fg = draw_pill(&mut canvas, plan.clock24, !model.twelve_hour);
         let h12_fg = draw_pill(&mut canvas, plan.clock12, model.twelve_hour);
+        draw_pill(&mut canvas, plan.update, false);
 
         // Hero.
         let accent = if model.peak { colors.peak } else { colors.off };
@@ -1320,6 +1328,7 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
                 Action::ZoneUtc => Some(plan.utc),
                 Action::Clock24 => Some(plan.clock24),
                 Action::Clock12 => Some(plan.clock12),
+                Action::CheckUpdates => Some(plan.update),
                 Action::ToggleNotify | Action::ToggleAutostart => plan
                     .switch_rows
                     .iter()
@@ -1338,6 +1347,7 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
                         | Action::ZoneUtc
                         | Action::Clock24
                         | Action::Clock12
+                        | Action::CheckUpdates
                         | Action::OpenGithub
                 );
                 let inset = if pill { 0.0 } else { 2.0 * scale };
@@ -1419,6 +1429,14 @@ pub fn paint(surface: &mut Surface, model: &Model, scale: f32) -> Option<Card> {
         draw_text(hdc, fonts.pill, utc_fg, "UTC", at(plan.utc), DT_CENTER);
         draw_text(hdc, fonts.pill, h24_fg, "24h", at(plan.clock24), DT_CENTER);
         draw_text(hdc, fonts.pill, h12_fg, "12h", at(plan.clock12), DT_CENTER);
+        draw_text(
+            hdc,
+            fonts.tiny,
+            colors.faint,
+            &model.update_line,
+            at(plan.update),
+            DT_CENTER,
+        );
         draw_text(
             hdc,
             fonts.caption,

@@ -22,6 +22,7 @@ on:
     paths:
       - extension.js
       - price.js
+      - update.js
       - metadata.json
       - stylesheet.css
       - schemas/**
@@ -199,7 +200,7 @@ jobs:
           # the bundle, having just rebuilt it from the XML.
           glib-compile-schemas schemas
           rm -rf build && mkdir -p build/schemas
-          cp metadata.json extension.js price.js stylesheet.css LICENSE build/
+          cp metadata.json extension.js price.js update.js stylesheet.css LICENSE build/
           cp schemas/*.gschema.xml schemas/gschemas.compiled build/schemas/
 
           mkdir -p dist
@@ -214,7 +215,7 @@ jobs:
           echo "Bundle: $bundle"
           unzip -l "$bundle"
 
-          for required in metadata.json extension.js price.js stylesheet.css LICENSE \
+          for required in metadata.json extension.js price.js update.js stylesheet.css LICENSE \
                           schemas/gschemas.compiled; do
             unzip -Z1 "$bundle" | grep -qx "$required" || { echo "::error::$required missing from bundle"; exit 1; }
           done

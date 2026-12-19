@@ -19,13 +19,20 @@ const read = (name) => readFileSync(join(root, name), 'utf8');
 
 const version = () => JSON.parse(read('package.json')).version;
 
-test('package.json and Cargo.toml agree on the version', () => {
+test('package.json, metadata.json, Cargo.toml and the PowerShell script agree on the version', () => {
     const pkg = version();
+    const metadata = JSON.parse(read('metadata.json'));
+    assert.equal(metadata['version-name'], pkg, 'metadata.json version-name');
+
     for (const manifest of ['windows/rust/Cargo.toml', 'macos/rust/Cargo.toml']) {
         const cargo = read(manifest).match(/^version = "(.*)"/m);
         assert.ok(cargo, `${manifest} has no version line`);
         assert.equal(cargo[1], pkg, manifest);
     }
+
+    const ps = read('windows/DeepSeekPriceClock.ps1').match(/\$script:Version = '([^']+)'/);
+    assert.ok(ps, 'PowerShell script has no version line');
+    assert.equal(ps[1], pkg, 'windows/DeepSeekPriceClock.ps1');
 });
 
 test('the changelog has an entry for the current version', () => {

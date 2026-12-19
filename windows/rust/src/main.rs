@@ -39,13 +39,17 @@ mod win {
     use std::cell::UnsafeCell;
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::Mutex;
     #[cfg(feature = "bench")]
     use std::time::Instant;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use deepseek_price_clock::pricing::{self, Kind};
+    use deepseek_price_clock::update;
 
     use crate::paint::{self, Action, Card, Model, RateRow, Surface, WindowRow, Zone};
 
@@ -57,6 +61,14 @@ mod win {
         CreateBitmap, CreateDIBSection, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromPoint,
         ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, MONITORINFO,
         MONITOR_DEFAULTTONEAREST, RGBQUAD,
+    };
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT,
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     use windows_sys::Win32::System::Registry::{
@@ -77,7 +89,7 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateIconFromResourceEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
         DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer,
-        LoadCursorW, LookupIconIdFromDirectoryEx, PostQuitMessage, RegisterClassW,
+        LoadCursorW, LookupIconIdFromDirectoryEx, PostMessageW, PostQuitMessage, RegisterClassW,
         RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow,
         TranslateMessage, UpdateLayeredWindow, HICON, ICONINFO, IDC_ARROW, IDC_HAND,
         LR_DEFAULTCOLOR, MSG, SM_CXSMICON, SW_SHOWNA, WM_ACTIVATE, WM_APP, WM_CONTEXTMENU,
@@ -99,8 +111,10 @@ mod win {
 
     const TRAY_ICON_ID: u32 = 1;
     const TRAY_MESSAGE: u32 = WM_APP + 1;
+    const UPDATE_MESSAGE: u32 = WM_APP + 2;
     const TIMER_REFRESH: usize = 1;
     const TIMER_POPUP: usize = 2;
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
     /// The tooltip and the dot only need a minute's worth of accuracy; the card
     /// has its own one second timer while it is open.
     const REFRESH_MS: u32 = 20_000;
@@ -146,6 +160,14 @@ mod win {
 
     static APP: AppCell = AppCell(UnsafeCell::new(None));
 
+    enum UpdateResult {
+        UpToDate,
+        Updated { version: String, staged: PathBuf },
+        Failed,
+    }
+
+    static UPDATE_RESULT: Mutex<Option<UpdateResult>> = Mutex::new(None);
+
     /// Run `f` against the app if it has been created. The closure must not pump
     /// messages, so no second `&mut App` can exist while it runs.
     unsafe fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -183,6 +205,13 @@ mod win {
         origin: (i32, i32),
         hidden_at_ms: i64,
         exe: String,
+        /// Tiny header line showing the version and update status.
+        update_line: String,
+        update_busy: bool,
+        /// True when the user asked for this check (or clicked while the
+        /// background check was already running), so the result is shown.
+        update_manual: bool,
+        last_update_check: i64,
     }
 
     impl App {
@@ -218,6 +247,10 @@ mod win {
                 origin: (0, 0),
                 hidden_at_ms: 0,
                 exe,
+                update_line: idle_update_line(),
+                update_busy: false,
+                update_manual: false,
+                last_update_check: read_dword("LastUpdateCheck").map(|v| v as i64).unwrap_or(0),
             }
         }
 
@@ -230,6 +263,11 @@ mod win {
             // Re-read here rather than per repaint: this runs every 20 s, so an
             // external change to the Run key still shows up promptly.
             self.autostart = autostart_enabled();
+            if !self.update_busy
+                && update::check_due(now, self.last_update_check, update::CHECK_INTERVAL_SECS)
+            {
+                self.start_update_check(false);
+            }
             let left = pricing::format_countdown(next.time - now);
 
             // One-shot adaptive timer: wake at most every REFRESH_MS, and wake
@@ -286,7 +324,7 @@ mod win {
         /// Render and show the card. `keep_origin` is used for the one second
         /// tick and hover repaints so the panel does not follow the pointer.
         fn show_popup(&mut self, keep_origin: bool) -> bool {
-            let model = build_model(
+            let mut model = build_model(
                 now_secs(),
                 self.zone,
                 self.dark,
@@ -295,6 +333,7 @@ mod win {
                 self.autostart,
                 self.twelve_hour,
             );
+            model.update_line = self.update_line.clone();
             // The scale is fixed for the life of an open card: `place_card`
             // only runs on a fresh open, so re-querying the monitor every
             // second would be two syscalls for an unchanging value.
@@ -437,7 +476,77 @@ mod win {
                     self.hide_popup();
                     open_github_page();
                 }
+                Action::CheckUpdates => {
+                    if self.update_busy {
+                        self.update_manual = true;
+                        if self.update_line == idle_update_line() {
+                            self.update_line = status_update_line("Checking…");
+                        }
+                    } else {
+                        self.start_update_check(true);
+                    }
+                    if self.shown {
+                        self.show_popup(true);
+                    }
+                }
                 Action::Quit => self.exit(),
+            }
+        }
+
+        fn start_update_check(&mut self, manual: bool) {
+            if self.update_busy {
+                if manual {
+                    self.update_manual = true;
+                }
+                return;
+            }
+            self.update_busy = true;
+            self.update_manual = manual;
+            if manual {
+                self.update_line = status_update_line("Checking…");
+            }
+            spawn_update_check(self.hwnd as usize);
+        }
+
+        fn handle_update_result(&mut self) {
+            let Some(result) = UPDATE_RESULT.lock().ok().and_then(|mut slot| slot.take()) else {
+                return;
+            };
+            self.update_busy = false;
+            let manual = self.update_manual;
+            self.update_manual = false;
+            let now = now_secs();
+            self.last_update_check = now;
+            write_dword("LastUpdateCheck", now.clamp(0, u32::MAX as i64) as u32);
+            match result {
+                UpdateResult::UpToDate => {
+                    self.update_line = if manual {
+                        status_update_line("Up to date")
+                    } else {
+                        idle_update_line()
+                    };
+                }
+                UpdateResult::Failed => {
+                    self.update_line = if manual {
+                        status_update_line("Check failed")
+                    } else {
+                        idle_update_line()
+                    };
+                }
+                UpdateResult::Updated { version, staged } => {
+                    self.update_line = progress_update_line(&version);
+                    if self.shown {
+                        self.show_popup(true);
+                    }
+                    if apply_update(&staged, &self.exe) {
+                        self.exit();
+                        return;
+                    }
+                    self.update_line = status_update_line("Check failed");
+                }
+            }
+            if self.shown {
+                self.show_popup(true);
             }
         }
 
@@ -581,8 +690,21 @@ mod win {
             notify,
             autostart,
             twelve_hour,
+            update_line: idle_update_line(),
             hover,
         }
+    }
+
+    fn idle_update_line() -> String {
+        format!("v{VERSION} ↻")
+    }
+
+    fn status_update_line(status: &str) -> String {
+        format!("v{VERSION} · {status}")
+    }
+
+    fn progress_update_line(next: &str) -> String {
+        format!("v{VERSION} → v{next}…")
     }
 
     impl ModelRate {
@@ -720,6 +842,10 @@ mod win {
                     }
                     _ => {}
                 }
+                0
+            }
+            UPDATE_MESSAGE => {
+                with_app(|app| app.handle_update_result());
                 0
             }
             WM_TIMER => {
@@ -1323,6 +1449,290 @@ mod win {
             unsafe { GetModuleFileNameW(null_mut(), buffer.as_mut_ptr(), buffer.len() as u32) }
                 as usize;
         String::from_utf16_lossy(&buffer[..length])
+    }
+
+    // ----------------------------------------------------------------------
+    // Self-update
+
+    fn spawn_update_check(hwnd: usize) {
+        std::thread::spawn(move || {
+            let result = perform_update_check();
+            if let Ok(mut slot) = UPDATE_RESULT.lock() {
+                *slot = Some(result);
+            }
+            unsafe {
+                PostMessageW(hwnd as HWND, UPDATE_MESSAGE, 0, 0);
+            }
+        });
+    }
+
+    fn perform_update_check() -> UpdateResult {
+        let Some(json) = http_get(update::RELEASE_API_URL, 1_000_000) else {
+            return UpdateResult::Failed;
+        };
+        let json = String::from_utf8_lossy(&json);
+        let Some(tag) = update::release_tag(&json) else {
+            return UpdateResult::Failed;
+        };
+        if !update::is_newer(&tag, VERSION) {
+            return UpdateResult::UpToDate;
+        }
+        let url = update::asset_url(&tag, update::WINDOWS_ASSET);
+        let Some(bytes) = http_get(&url, 32 * 1024 * 1024) else {
+            return UpdateResult::Failed;
+        };
+        if bytes.len() < 1024 || !update::looks_like_pe(&bytes) {
+            return UpdateResult::Failed;
+        }
+        let Some(dir) = local_appdata_dir().map(|p| p.join("DeepSeekPriceClock").join("updates"))
+        else {
+            return UpdateResult::Failed;
+        };
+        if std::fs::create_dir_all(&dir).is_err() {
+            return UpdateResult::Failed;
+        }
+        let version = tag.trim_start_matches(['v', 'V']).to_string();
+        let staged = dir.join(format!("DeepSeekPriceClock-{version}.exe"));
+        if std::fs::write(&staged, &bytes).is_err() {
+            return UpdateResult::Failed;
+        }
+        UpdateResult::Updated { version, staged }
+    }
+
+    struct WinHttpHandle(*mut c_void);
+
+    impl Drop for WinHttpHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Minimal HTTPS GET via WinHTTP (no extra crate): returns the body when
+    /// the final response after redirects is HTTP 200.
+    fn http_get(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))?;
+        let (host, path) = match rest.find('/') {
+            Some(index) => (&rest[..index], &rest[index..]),
+            None => (rest, "/"),
+        };
+        let ua = format!("DeepSeekPriceClock/{VERSION}");
+        let ua = wide(&ua);
+        let host = wide(host);
+        let verb = wide("GET");
+        let path = wide(path);
+        let headers = wide("Accept: application/vnd.github+json\r\n");
+
+        unsafe {
+            let session = WinHttpHandle(WinHttpOpen(
+                ua.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                null(),
+                null(),
+                0,
+            ));
+            if session.0.is_null() {
+                return None;
+            }
+            WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 30_000);
+            let policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(
+                session.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                &policy as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+            let connect = WinHttpHandle(WinHttpConnect(
+                session.0,
+                host.as_ptr(),
+                INTERNET_DEFAULT_HTTPS_PORT,
+                0,
+            ));
+            if connect.0.is_null() {
+                return None;
+            }
+            let request = WinHttpHandle(WinHttpOpenRequest(
+                connect.0,
+                verb.as_ptr(),
+                path.as_ptr(),
+                null(),
+                null(),
+                null(),
+                WINHTTP_FLAG_SECURE,
+            ));
+            if request.0.is_null() {
+                return None;
+            }
+            if WinHttpSendRequest(
+                request.0,
+                headers.as_ptr(),
+                (headers.len() - 1) as u32,
+                null(),
+                0,
+                0,
+                0,
+            ) == 0
+            {
+                return None;
+            }
+            if WinHttpReceiveResponse(request.0, null_mut()) == 0 {
+                return None;
+            }
+            let mut status: u32 = 0;
+            let mut size = size_of::<u32>() as u32;
+            if WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                &mut status as *mut u32 as *mut c_void,
+                &mut size,
+                null_mut(),
+            ) == 0
+                || status != 200
+            {
+                return None;
+            }
+            let mut expected_length: u32 = 0;
+            let mut length_size = size_of::<u32>() as u32;
+            if WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                &mut expected_length as *mut u32 as *mut c_void,
+                &mut length_size,
+                null_mut(),
+            ) == 0
+            {
+                expected_length = 0;
+            }
+            let mut out = Vec::new();
+            loop {
+                let mut available: u32 = 0;
+                if WinHttpQueryDataAvailable(request.0, &mut available) == 0 {
+                    return None;
+                }
+                if available == 0 {
+                    break;
+                }
+                if out.len().saturating_add(available as usize) > max_bytes {
+                    return None;
+                }
+                let start = out.len();
+                out.resize(start + available as usize, 0);
+                let mut read: u32 = 0;
+                if WinHttpReadData(
+                    request.0,
+                    out[start..].as_mut_ptr() as *mut c_void,
+                    available,
+                    &mut read,
+                ) == 0
+                {
+                    return None;
+                }
+                if read == 0 {
+                    break;
+                }
+                out.truncate(start + read as usize);
+            }
+            if expected_length != 0 && out.len() != expected_length as usize {
+                return None;
+            }
+            Some(out)
+        }
+    }
+
+    fn local_appdata_dir() -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+            })
+    }
+
+    fn ps_quote(value: &str) -> String {
+        value.replace('\'', "''")
+    }
+
+    /// Wait for this process to exit, swap in the downloaded exe (falling back
+    /// to a writable per-user copy if the current folder is protected), and
+    /// start the new build. A hidden PowerShell script does the swap because a
+    /// running Windows executable cannot overwrite itself.
+    fn apply_update(staged: &Path, exe: &str) -> bool {
+        let dir = local_appdata_dir()
+            .map(|p| p.join("DeepSeekPriceClock"))
+            .unwrap_or_else(std::env::temp_dir);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return false;
+        }
+        let script_path = dir.join("apply-update.ps1");
+        let fallback = dir.join("DeepSeekPriceClock.exe");
+        let pid = std::process::id();
+        let script = format!(
+            r#"$ErrorActionPreference = 'SilentlyContinue'
+$deadline = (Get-Date).AddSeconds(30)
+while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{
+    if ((Get-Date) -gt $deadline) {{ exit 1 }}
+    Start-Sleep -Milliseconds 200
+}}
+$staged = '{staged}'
+$target = '{target}'
+$fallback = '{fallback}'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fallback) | Out-Null
+if (Test-Path -LiteralPath $target) {{
+    $old = $target + '.old'
+    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+    try {{
+        Move-Item -LiteralPath $target -Destination $old -Force -ErrorAction Stop
+        try {{
+            Move-Item -LiteralPath $staged -Destination $target -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+            Start-Process -FilePath $target
+            exit
+        }} catch {{
+            Move-Item -LiteralPath $old -Destination $target -Force -ErrorAction SilentlyContinue
+        }}
+    }} catch {{}}
+}}
+try {{
+    Copy-Item -LiteralPath $staged -Destination $fallback -Force -ErrorAction Stop
+    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+    Start-Process -FilePath $fallback
+    exit
+}} catch {{}}
+if (Test-Path -LiteralPath $target) {{ Start-Process -FilePath $target }}
+"#,
+            pid = pid,
+            staged = ps_quote(&staged.to_string_lossy()),
+            target = ps_quote(exe),
+            fallback = ps_quote(&fallback.to_string_lossy()),
+        );
+        if std::fs::write(&script_path, script).is_err() {
+            return false;
+        }
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
     }
 
     // ----------------------------------------------------------------------

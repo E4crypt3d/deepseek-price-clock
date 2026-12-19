@@ -175,6 +175,7 @@ That writes `card.bmp` (dark) and `card-light.bmp` (light).
 | `rust/src/main.rs` | The native tray app: window, tray icon, timers, settings, placement |
 | `rust/src/paint.rs` | The card: layout, rounded shapes, shadow, text, hit areas, themes |
 | `rust/src/pricing.rs` | Pricing rules, timeline segments and window list, shared and tested |
+| `rust/src/update.rs` | Version comparison, release-tag parsing and update scheduling (shared with the lib tests) |
 | `rust/build.rs` | Compiles `app.rc`: the exe icon and the version block Explorer shows |
 | `rust/assets/` | Generated: `app.ico`, one alpha mask per tray size, and the GitHub masks |
 | `tools/make-icons.py` | Rasterises the SVGs in `assets/` into `rust/assets/` (standard library only) |
@@ -214,6 +215,18 @@ The Run entry holds the exe's absolute path, so replacing the file in place
 keeps working as-is. If you unpack a new version somewhere else, just run it
 once: it detects that the entry names another copy and takes it over, so the
 next login starts the new build. Nothing needs to be toggled.
+
+The native app also updates itself: once a day it checks the GitHub release
+API, downloads `DeepSeekPriceClock.exe` over WinHTTP, validates it and hands
+the swap to a hidden PowerShell helper after the old process exits. If the
+current folder is not writable (for example a protected Program Files folder),
+the new build is installed to `%LOCALAPPDATA%\DeepSeekPriceClock` and
+autostart is pointed there by the usual adopt-on-launch logic. The current
+version and a tiny refresh control share the second header row on the card
+(next to 24h/12h), so nothing changes size; click it to check immediately.
+The PowerShell fallback shows its version on the existing headline row, which
+is also clickable, and its daily background check updates the scripts in place
+and restarts the clock.
 
 ## Measuring a repaint
 

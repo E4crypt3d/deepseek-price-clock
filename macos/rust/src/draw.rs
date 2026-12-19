@@ -281,6 +281,8 @@ pub struct Plan {
     utc: RectF,
     clock24: RectF,
     clock12: RectF,
+    /// Tiny version/update pill between the zone caption and the format pills.
+    update: RectF,
     zone: RectF,
     dot: (f64, f64),
     badge: RectF,
@@ -326,7 +328,10 @@ pub fn layout(model: &Model, fonts: &Fonts) -> Plan {
     let clock24 = RectF::new(clock12.x - 2.0 - fonts.h24_w, y, fonts.h24_w, pill_h);
     hits.push((Action::Clock12, clock12));
     hits.push((Action::Clock24, clock24));
-    let zone = RectF::new(pad, y, clock24.x - 8.0 - pad, pill_h);
+    let update_w = measure_width(&fonts.tiny, &model.update_line) + 16.0;
+    let update = RectF::new(clock24.x - 8.0 - update_w, y, update_w, pill_h);
+    hits.push((Action::CheckUpdates, update));
+    let zone = RectF::new(pad, y, update.x - 8.0 - pad, pill_h);
     y += pill_h + 9.0;
 
     let dot_y = y + 9.0;
@@ -431,6 +436,7 @@ pub fn layout(model: &Model, fonts: &Fonts) -> Plan {
         utc,
         clock24,
         clock12,
+        update,
         zone,
         dot: (pad + 7.5, dot_y),
         badge,
@@ -526,6 +532,7 @@ impl crate::macos::App {
         let utc_fg = draw_pill(plan.utc, model.zone == Zone::Utc);
         let h24_fg = draw_pill(plan.clock24, !model.twelve_hour);
         let h12_fg = draw_pill(plan.clock12, model.twelve_hour);
+        fill_round(plan.update, 6.0, &colors.toggle_bg.color());
 
         let accent = if model.peak {
             colors.peak.color()
@@ -575,6 +582,7 @@ impl crate::macos::App {
                 Action::ZoneUtc => Some(plan.utc),
                 Action::Clock24 => Some(plan.clock24),
                 Action::Clock12 => Some(plan.clock12),
+                Action::CheckUpdates => Some(plan.update),
                 Action::ToggleNotify | Action::ToggleAutostart => plan
                     .switch_rows
                     .iter()
@@ -591,6 +599,7 @@ impl crate::macos::App {
                         | Action::ZoneUtc
                         | Action::Clock24
                         | Action::Clock12
+                        | Action::CheckUpdates
                         | Action::OpenGithub
                 );
                 if pill {
@@ -648,6 +657,13 @@ impl crate::macos::App {
         draw_text("UTC", &fonts.pill, &utc_fg, plan.utc, Align::Center);
         draw_text("24h", &fonts.pill, &h24_fg, plan.clock24, Align::Center);
         draw_text("12h", &fonts.pill, &h12_fg, plan.clock12, Align::Center);
+        draw_text(
+            &model.update_line,
+            &fonts.tiny,
+            &faint_color,
+            plan.update,
+            Align::Center,
+        );
         draw_text(
             &model.zone_caption,
             &fonts.caption,
